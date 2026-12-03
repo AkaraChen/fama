@@ -108,7 +108,8 @@ Fama 使用适用于所有格式化工具的统一配置。以下是支持的完
 | **JSONC**       | Biome        | ✅       | ❌   | ❌       | N/A  | N/A      | 允许注释                          |
 | **JSON5**       | dprint-json  | ✅       | N/A  | ✅       | N/A  | N/A      | 原生 crate（`dprint-plugin-json`） |
 | **Jupyter**     | dprint-jupyter | ✅*    | N/A  | N/A      | N/A  | N/A      | `.ipynb` 代码块自动路由回 Fama 各语言格式化器 |
-| **HTML**        | Biome        | ✅       | N/A  | N/A      | N/A  | N/A      | 包括 Vue/Svelte/Astro            |
+| **HTML**        | Biome        | ✅       | N/A  | N/A      | N/A  | N/A      |                                   |
+| **Astro / Vue / Svelte** | markup_fmt + Biome + Malva | ✅ | ✅ | ✅ | ✅ | ✅ | 原生 `.astro`/`.vue`/`.svelte`，支持嵌入式 JS/TS/CSS/SCSS/Less/Sass 格式化 |
 | **GraphQL**     | Biome        | ✅       | N/A  | N/A      | N/A  | N/A      |                                   |
 | **CSS**         | dprint/Malva | ✅       | ✅   | ✅       | N/A  | N/A      | 包括 SCSS, LESS, Sass            |
 | **Markdown**    | dprint       | ✅*      | N/A  | N/A      | N/A  | N/A      | *仅 line_width, line_ending      |

@@ -1,7 +1,7 @@
 // biome-js-formatter - Biome formatting module
 //
 // Provides a unified formatting API for JavaScript, TypeScript, JSX, TSX,
-// JSON, JSONC, HTML, Vue, Svelte, Astro, and GraphQL using Biome crates.
+// JSON, JSONC, HTML, and GraphQL using Biome crates.
 // Also provides import sorting via Biome's OrganizeImports analyzer rule.
 
 use biome_formatter::{
@@ -42,8 +42,8 @@ impl Formatter for BiomeFormatter {
 	fn extensions(&self) -> &'static [&'static str] {
 		&[
 			"js", "cjs", "mjs", "ts", "mts", "cts", "jsx", "mjsx", "cjsx",
-			"tsx", "mtsx", "ctsx", "json", "jsonc", "html", "htm", "vue",
-			"svelte", "astro", "graphql", "gql",
+			"tsx", "mtsx", "ctsx", "json", "jsonc", "html", "htm", "graphql",
+			"gql",
 		]
 	}
 
@@ -135,6 +135,16 @@ fn sort_imports(
 	sorted_root
 }
 
+fn line_width_from_hint(print_width: usize) -> LineWidth {
+	let width = if print_width == 0 {
+		BIOME_LINE_WIDTH
+	} else {
+		u16::try_from(print_width.min(320)).unwrap_or(320)
+	};
+	LineWidth::try_from(width)
+		.unwrap_or_else(|_| LineWidth::try_from(BIOME_LINE_WIDTH).unwrap())
+}
+
 pub(crate) fn js_format_options(source_type: JsFileSource) -> JsFormatOptions {
 	JsFormatOptions::new(source_type)
 		.with_indent_style(BIOME_INDENT_STYLE)
@@ -147,14 +157,14 @@ pub(crate) fn js_format_options(source_type: JsFileSource) -> JsFormatOptions {
 		.with_bracket_spacing(BracketSpacing::from(BIOME_BRACKET_SPACING))
 }
 
-fn format_js_family(
+fn format_js_with_options(
 	source: &str,
 	file_path: &str,
 	source_type: JsFileSource,
+	options: JsFormatOptions,
+	should_sort_imports: bool,
 	file_type_name: &str,
 ) -> Result<String, String> {
-	let options = js_format_options(source_type);
-
 	let parsed = parse(source, source_type, JsParserOptions::default());
 
 	if parsed.has_errors() {
@@ -162,7 +172,9 @@ fn format_js_family(
 	}
 
 	let root = parsed.tree();
-	let sorted = if source.contains("import") || source.contains("from") {
+	let sorted = if should_sort_imports
+		&& (source.contains("import") || source.contains("from"))
+	{
 		sort_imports(&root, source_type, file_path)
 	} else {
 		None
@@ -179,6 +191,51 @@ fn format_js_family(
 		.print()
 		.map(|p| p.into_code())
 		.map_err(|e| format!("Print error: {e:?}"))
+}
+
+fn format_js_family(
+	source: &str,
+	file_path: &str,
+	source_type: JsFileSource,
+	file_type_name: &str,
+) -> Result<String, String> {
+	format_js_with_options(
+		source,
+		file_path,
+		source_type,
+		js_format_options(source_type),
+		true,
+		file_type_name,
+	)
+}
+
+pub(crate) fn format_embedded_js(
+	source: &str,
+	file_path: &str,
+	source_type: JsFileSource,
+	print_width: usize,
+	in_attr: bool,
+) -> Result<String, String> {
+	let quote_style = if in_attr {
+		match CONFIG.quote_style {
+			fama_common::QuoteStyle::Double => QuoteStyle::Single,
+			fama_common::QuoteStyle::Single => QuoteStyle::Double,
+		}
+	} else {
+		BIOME_QUOTE_STYLE
+	};
+	let options = js_format_options(source_type)
+		.with_line_width(line_width_from_hint(print_width))
+		.with_quote_style(quote_style);
+
+	format_js_with_options(
+		source,
+		file_path,
+		source_type,
+		options,
+		!in_attr,
+		"embedded script",
+	)
 }
 
 pub fn format_javascript(source: &str, file_path: &str) -> Result<String, String> {
@@ -198,7 +255,12 @@ pub fn format_tsx(source: &str, file_path: &str) -> Result<String, String> {
 }
 
 pub fn format_json(source: &str, _file_path: &str) -> Result<String, String> {
-	format_json_internal(source, JsonFileSource::json(), false)
+	format_json_internal(
+		source,
+		JsonFileSource::json(),
+		false,
+		LineWidth::try_from(BIOME_LINE_WIDTH).unwrap(),
+	)
 }
 
 pub fn format_jsonc(source: &str, _file_path: &str) -> Result<String, String> {
@@ -206,13 +268,41 @@ pub fn format_jsonc(source: &str, _file_path: &str) -> Result<String, String> {
 		source,
 		JsonFileSource::json_allow_comments("jsonc"),
 		true,
+		LineWidth::try_from(BIOME_LINE_WIDTH).unwrap(),
 	)
+}
+
+pub(crate) fn format_embedded_json(
+	source: &str,
+	allow_comments: bool,
+	print_width: usize,
+) -> Result<String, String> {
+	let line_width = line_width_from_hint(print_width);
+	if allow_comments {
+		format_json_internal(
+			source,
+			JsonFileSource::json_allow_comments("jsonc"),
+			true,
+			line_width,
+		)
+	} else {
+		format_json_internal(source, JsonFileSource::json(), false, line_width)
+			.or_else(|_| {
+				format_json_internal(
+					source,
+					JsonFileSource::json_allow_comments("jsonc"),
+					true,
+					line_width,
+				)
+			})
+	}
 }
 
 fn format_json_internal(
 	source: &str,
 	source_type: JsonFileSource,
 	allow_comments: bool,
+	line_width: LineWidth,
 ) -> Result<String, String> {
 	use biome_json_parser::JsonParserOptions;
 
@@ -222,7 +312,7 @@ fn format_json_internal(
 			.with_indent_width(
 				IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap(),
 			)
-			.with_line_width(LineWidth::try_from(BIOME_LINE_WIDTH).unwrap())
+			.with_line_width(line_width)
 			.with_line_ending(BIOME_LINE_ENDING);
 
 	let parser_options = if allow_comments {
@@ -271,33 +361,6 @@ pub fn format_html(source: &str, _file_path: &str) -> Result<String, String> {
 		.map_err(|e| format!("Print error: {e:?}"))
 }
 
-pub fn format_vue(source: &str, file_path: &str) -> Result<String, String> {
-	match format_html(source, file_path) {
-		Ok(result) => Ok(result),
-		Err(_) => Ok(source.to_string()),
-	}
-}
-
-pub fn format_svelte(source: &str, file_path: &str) -> Result<String, String> {
-	match format_html(source, file_path) {
-		Ok(result) => Ok(result),
-		Err(_) => {
-			eprintln!("Warning: {file_path} syntax not fully supported, file may not be properly formatted");
-			Ok(source.to_string())
-		}
-	}
-}
-
-pub fn format_astro(source: &str, file_path: &str) -> Result<String, String> {
-	match format_html(source, file_path) {
-		Ok(result) => Ok(result),
-		Err(_) => {
-			eprintln!("Warning: {file_path} syntax not fully supported, file may not be properly formatted");
-			Ok(source.to_string())
-		}
-	}
-}
-
 pub fn format_graphql(
 	source: &str,
 	_file_path: &str,
@@ -341,9 +404,6 @@ pub fn format_file(source: &str, path: &Path) -> Result<String, String> {
 		},
 		Some("jsonc") => format_jsonc(source, file_path),
 		Some("html" | "htm") => format_html(source, file_path),
-		Some("vue") => format_vue(source, file_path),
-		Some("svelte") => format_svelte(source, file_path),
-		Some("astro") => format_astro(source, file_path),
 		Some("graphql" | "gql") => format_graphql(source, file_path),
 		_ => Err(format!(
 			"File {} is not supported by biome",
@@ -387,8 +447,10 @@ mod tests {
 	#[test]
 	fn test_format_file_with_unsupported_type() {
 		let source = "test";
-		let result = format_file(source, Path::new("test.css"));
-		assert!(result.is_err());
+		for path in ["test.css", "test.astro", "test.vue", "test.svelte"] {
+			let result = format_file(source, Path::new(path));
+			assert!(result.is_err(), "biome should not claim {path}");
+		}
 	}
 
 	#[test]
