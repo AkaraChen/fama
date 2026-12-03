@@ -206,6 +206,19 @@ pub trait Formatter: Sync {
 			.collect()
 	}
 
+	/// Format a batch of files along with their source paths (called by the CLI
+	/// router when `supports_batch()` is true).
+	///
+	/// Defaults to delegating to [`Self::format_batch`], so batch formatters
+	/// that do not depend on file paths need not override this.
+	fn format_batch_with_paths(
+		&self,
+		files: &[(&str, &Path)],
+	) -> Vec<Result<String, String>> {
+		let contents: Vec<&str> = files.iter().map(|(c, _)| *c).collect();
+		self.format_batch(&contents)
+	}
+
 	/// Optional project-level config file to emit on `fama --export`.
 	fn exported_config(&self) -> Option<ExportedConfig> {
 		None
