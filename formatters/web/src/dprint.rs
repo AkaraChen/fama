@@ -149,6 +149,33 @@ pub fn format_sass(source: &str, _file_path: &str) -> Result<String, String> {
 		.map_err(|e| format!("SASS formatting error: {}", e))
 }
 
+pub(crate) fn format_embedded_style(
+	source: &str,
+	syntax: malva::Syntax,
+	print_width: usize,
+	in_attr: bool,
+) -> Result<String, String> {
+	let mut options = malva_options().clone();
+	options.layout.print_width = if print_width == 0 {
+		DPRINT_LINE_WIDTH as usize
+	} else {
+		print_width
+	};
+	if in_attr {
+		options.language.single_line_top_level_declarations = true;
+		options.language.quotes = match CONFIG.quote_style {
+			fama_common::QuoteStyle::Double => {
+				malva::config::Quotes::AlwaysSingle
+			}
+			fama_common::QuoteStyle::Single => {
+				malva::config::Quotes::AlwaysDouble
+			}
+		};
+	}
+	malva::format_text(source, syntax, &options)
+		.map_err(|e| format!("Style formatting error: {e}"))
+}
+
 pub fn format_file(source: &str, path: &Path) -> Result<String, String> {
 	let file_path = path.to_str().unwrap_or("");
 	match path.extension().and_then(|e| e.to_str()) {

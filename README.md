@@ -108,7 +108,8 @@ Fama uses a unified configuration that applies across all formatters. Below is t
 | **JSONC**       | Biome        | ✅           | ❌    | ❌             | N/A        | N/A             | Comments allowed                  |
 | **JSON5**       | dprint-json  | ✅           | N/A   | ✅             | N/A        | N/A             | Native crate (`dprint-plugin-json`) |
 | **Jupyter**     | dprint-jupyter | ✅*        | N/A   | N/A            | N/A        | N/A             | `.ipynb` cells routed through Fama formatters |
-| **HTML**        | Biome        | ✅           | N/A   | N/A            | N/A        | N/A             | Includes Vue/Svelte/Astro         |
+| **HTML**        | Biome        | ✅           | N/A   | N/A            | N/A        | N/A             |                                   |
+| **Astro / Vue / Svelte** | markup_fmt + Biome + Malva | ✅ | ✅ | ✅ | ✅ | ✅ | Native `.astro`/`.vue`/`.svelte` with embedded JS/TS/CSS/SCSS/Less/Sass formatting |
 | **GraphQL**     | Biome        | ✅           | N/A   | N/A            | N/A        | N/A             |                                   |
 | **CSS**         | dprint/Malva | ✅           | ✅    | ✅             | N/A        | N/A             | Includes SCSS, LESS, Sass         |
 | **Markdown**    | dprint       | ✅*          | N/A   | N/A            | N/A        | N/A             | *line_width, line_ending only     |

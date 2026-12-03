@@ -620,26 +620,37 @@ mod tests {
 
 	#[test]
 	fn test_format_content_vue() {
-		let content = "<template><div>Hi</div></template>";
-		let result = format_content(content, "test.vue");
-
-		assert!(result.is_ok());
+		let content = "<template><div   :class=\"{active:ok}\">{{msg}}</div></template>\n<script setup lang=\"ts\">const msg:string='hi'</script>\n<style scoped lang=\"scss\">.box{color:red;}</style>\n";
+		let formatted = format_content(content, "test.vue").unwrap();
+		assert!(formatted.contains("const msg: string = \"hi\";"), "{formatted}");
+		assert!(formatted.contains("color: red;"), "{formatted}");
+		let second = format_content(&formatted, "test.vue").unwrap();
+		assert_eq!(formatted, second);
+		assert!(format_content("<template><div><span></div></template>", "bad.vue").is_err());
 	}
 
 	#[test]
 	fn test_format_content_svelte() {
-		let content = "<div>Hello</div>";
-		let result = format_content(content, "test.svelte");
-
-		assert!(result.is_ok());
+		let content = "<script lang=\"ts\">let count:number=0</script>\n{#if count>0}<p>{count}</p>{/if}\n<style>p{color:blue}</style>\n";
+		let formatted = format_content(content, "test.svelte").unwrap();
+		assert!(formatted.contains("let count: number = 0;"), "{formatted}");
+		assert!(formatted.contains("{#if count > 0}"), "{formatted}");
+		assert!(formatted.contains("color: blue;"), "{formatted}");
+		let second = format_content(&formatted, "test.svelte").unwrap();
+		assert_eq!(formatted, second);
+		assert!(format_content("{#if ok}<p>unclosed</p>", "bad.svelte").is_err());
 	}
 
 	#[test]
 	fn test_format_content_astro() {
-		let content = "---\nconst x = 1;\n---\n<div></div>";
-		let result = format_content(content, "test.astro");
-
-		assert!(result.is_ok());
+		let content = "---\nconst title:string='Hello'\n---\n<main><h1>{title}</h1></main>\n<script>const x=1+2</script>\n<style>h1{color:red}</style>\n";
+		let formatted = format_content(content, "test.astro").unwrap();
+		assert!(formatted.contains("const title: string = \"Hello\";"), "{formatted}");
+		assert!(formatted.contains("const x = 1 + 2;"), "{formatted}");
+		assert!(formatted.contains("color: red;"), "{formatted}");
+		let second = format_content(&formatted, "test.astro").unwrap();
+		assert_eq!(formatted, second);
+		assert!(format_content("---\nconst x = ;\n---\n<div>bad</div>", "bad.astro").is_err());
 	}
 
 	#[test]

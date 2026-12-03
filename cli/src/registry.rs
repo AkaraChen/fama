@@ -279,13 +279,18 @@ mod tests {
 			"tsconfig.jsonc",
 			"test.html",
 			"test.htm",
-			"test.vue",
-			"test.svelte",
-			"test.astro",
 			"query.graphql",
 			"query.gql",
 		] {
 			assert_eq!(resolve_name(path), Some("biome"), "{path}");
+		}
+
+		for path in [
+			"test.astro",
+			"test.vue",
+			"test.svelte",
+		] {
+			assert_eq!(resolve_name(path), Some("markup"), "{path}");
 		}
 
 		for path in [
