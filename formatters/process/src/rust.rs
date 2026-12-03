@@ -1,13 +1,47 @@
-//! Rust formatter using rustfmt (batched & single-file).
+//! Rust formatter using rustfmt (batched & single-file) with automatic
+//! `Cargo.toml` edition detection.
 
+use crate::process;
 use fama_common::{
 	ExportedConfig, FormatConfig, Formatter as FamaFormatter, IndentStyle,
 	LineEnding, CONFIG,
 };
-use rust_format::{Config, Formatter, RustFmt};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::{OnceLock, RwLock};
+
+/// Default Rust edition used when no `Cargo.toml` manifest is found.
+const DEFAULT_EDITION: &str = "2024";
+
+/// Cargo's default edition when a `[package]` table omits `edition`.
+const PACKAGE_DEFAULT_EDITION: &str = "2015";
+
+const RUSTFMT_INSTALL_HINT: &str =
+	"Install rustfmt via `rustup component add rustfmt`.";
+
+/// Cached mapping from normalized directory path to its resolved Rust edition.
+static EDITION_CACHE: OnceLock<RwLock<HashMap<PathBuf, &'static str>>> =
+	OnceLock::new();
+
+/// Cached workspace-root edition lookup for directories inspected during
+/// `edition.workspace = true` resolution.
+static WORKSPACE_CACHE: OnceLock<RwLock<HashMap<PathBuf, WorkspaceLookup>>> =
+	OnceLock::new();
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceLookup {
+	NoManifest,
+	NotAWorkspace,
+	Workspace(Option<&'static str>),
+}
+
+#[cfg(test)]
+thread_local! {
+	/// Counts top-level batch bisect fallbacks initiated on the current thread.
+	static BISECT_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// Formatter implementation for Rust via `rustfmt`.
 pub struct RustFormatter;
@@ -22,7 +56,7 @@ impl FamaFormatter for RustFormatter {
 	}
 
 	fn format(&self, content: &str, path: &Path) -> Result<String, String> {
-		format_rust(content, path.to_str().unwrap_or(""))
+		format_rust_with_path(content, path)
 	}
 
 	fn supports_batch(&self) -> bool {
@@ -31,6 +65,13 @@ impl FamaFormatter for RustFormatter {
 
 	fn format_batch(&self, contents: &[&str]) -> Vec<Result<String, String>> {
 		format_batch(contents)
+	}
+
+	fn format_batch_with_paths(
+		&self,
+		files: &[(&str, &Path)],
+	) -> Vec<Result<String, String>> {
+		format_batch_with_paths(files)
 	}
 
 	fn exported_config(&self) -> Option<ExportedConfig> {
@@ -86,40 +127,356 @@ fn config_options() -> String {
 	)
 }
 
-fn rustfmt_binary() -> std::ffi::OsString {
-	std::env::var_os("RUSTFMT")
-		.unwrap_or_else(|| std::ffi::OsString::from("rustfmt"))
+fn rustfmt_binary() -> String {
+	process::resolve_binary("RUSTFMT", "rustfmt")
 }
 
-pub fn format_rust(source: &str, _file_path: &str) -> Result<String, String> {
-	let config = Config::new_str()
-		.option("hard_tabs", RUSTFMT_HARD_TABS)
-		.option("tab_spaces", RUSTFMT_TAB_SPACES)
-		.option("max_width", RUSTFMT_MAX_WIDTH)
-		.option("newline_style", RUSTFMT_NEWLINE_STYLE);
+fn edition_cache() -> &'static RwLock<HashMap<PathBuf, &'static str>> {
+	EDITION_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
-	let formatter = RustFmt::from_config(config);
+fn workspace_cache() -> &'static RwLock<HashMap<PathBuf, WorkspaceLookup>> {
+	WORKSPACE_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
-	formatter
-		.format_str(source)
-		.map_err(|e| format!("rustfmt error: {}", e))
+fn normalize_path(path: &Path) -> PathBuf {
+	let mut normalized = PathBuf::new();
+	for component in path.components() {
+		match component {
+			Component::CurDir => {}
+			Component::ParentDir => {
+				if matches!(
+					normalized.components().next_back(),
+					Some(Component::Normal(_))
+				) {
+					normalized.pop();
+				} else if !matches!(
+					normalized.components().next_back(),
+					Some(Component::RootDir | Component::Prefix(_))
+				) {
+					normalized.push(component);
+				}
+			}
+			other => normalized.push(other),
+		}
+	}
+	normalized
+}
+
+fn starting_dir(path: &Path) -> Option<PathBuf> {
+	if path.as_os_str().is_empty() {
+		return None;
+	}
+
+	let abs_path = if path.is_absolute() {
+		normalize_path(path)
+	} else {
+		// Do not resolve synthetic/in-memory filenames (e.g. "test.rs",
+		// "input.rs") against the current working directory when neither the
+		// file nor a non-empty parent directory exists on disk.
+		let exists = path.exists()
+			|| path.parent().is_some_and(|parent| {
+				!parent.as_os_str().is_empty() && parent.exists()
+			});
+		if !exists {
+			return None;
+		}
+		let cwd = std::env::current_dir().ok()?;
+		normalize_path(&cwd.join(path))
+	};
+
+	if abs_path.extension().is_none() && abs_path.is_dir() {
+		Some(abs_path)
+	} else {
+		abs_path.parent().map(Path::to_path_buf)
+	}
+}
+
+fn parse_edition_str(value: &str) -> Option<&'static str> {
+	match value.trim() {
+		"2015" => Some("2015"),
+		"2018" => Some("2018"),
+		"2021" => Some("2021"),
+		"2024" => Some("2024"),
+		_ => None,
+	}
+}
+
+fn workspace_package_edition(table: &toml::Table) -> Option<&'static str> {
+	table
+		.get("workspace")
+		.and_then(toml::Value::as_table)
+		.and_then(|ws| ws.get("package"))
+		.and_then(toml::Value::as_table)
+		.and_then(|pkg| pkg.get("edition"))
+		.and_then(toml::Value::as_str)
+		.and_then(parse_edition_str)
+}
+
+enum ManifestEdition {
+	Explicit(&'static str),
+	Workspace { workspace_path: Option<String> },
+	PackageDefault,
+	WorkspaceOnly(Option<&'static str>),
+	Unrecognized,
+}
+
+fn parse_manifest_edition(content: &str) -> ManifestEdition {
+	let Ok(table) = content.parse::<toml::Table>() else {
+		return ManifestEdition::Unrecognized;
+	};
+
+	if let Some(pkg) = table.get("package").and_then(toml::Value::as_table) {
+		return match pkg.get("edition") {
+			Some(toml::Value::String(s)) => parse_edition_str(s)
+				.map(ManifestEdition::Explicit)
+				.unwrap_or(ManifestEdition::Unrecognized),
+			Some(toml::Value::Table(ed_table))
+				if ed_table.get("workspace").and_then(toml::Value::as_bool)
+					== Some(true) =>
+			{
+				if let Some(ed) = workspace_package_edition(&table) {
+					ManifestEdition::Explicit(ed)
+				} else {
+					let workspace_path = pkg
+						.get("workspace")
+						.and_then(toml::Value::as_str)
+						.map(String::from);
+					ManifestEdition::Workspace { workspace_path }
+				}
+			}
+			None => ManifestEdition::PackageDefault,
+			_ => ManifestEdition::Unrecognized,
+		};
+	}
+
+	if table.get("workspace").is_some_and(toml::Value::is_table) {
+		return ManifestEdition::WorkspaceOnly(workspace_package_edition(
+			&table,
+		));
+	}
+
+	ManifestEdition::Unrecognized
+}
+
+fn lookup_workspace_at(dir: &Path) -> WorkspaceLookup {
+	if let Some(&cached) = workspace_cache()
+		.read()
+		.unwrap_or_else(|e| e.into_inner())
+		.get(dir)
+	{
+		return cached;
+	}
+
+	let manifest_path = dir.join("Cargo.toml");
+	let result = if !manifest_path.is_file() {
+		WorkspaceLookup::NoManifest
+	} else {
+		match std::fs::read_to_string(&manifest_path)
+			.ok()
+			.and_then(|content| content.parse::<toml::Table>().ok())
+		{
+			Some(table)
+				if table
+					.get("workspace")
+					.is_some_and(toml::Value::is_table) =>
+			{
+				WorkspaceLookup::Workspace(workspace_package_edition(&table))
+			}
+			_ => WorkspaceLookup::NotAWorkspace,
+		}
+	};
+
+	workspace_cache()
+		.write()
+		.unwrap_or_else(|e| e.into_inner())
+		.insert(dir.to_path_buf(), result);
+	result
+}
+
+fn resolve_workspace_edition(
+	manifest_dir: &Path,
+	workspace_path: Option<&str>,
+) -> Option<&'static str> {
+	if let Some(rel) = workspace_path {
+		let ws_dir = normalize_path(&manifest_dir.join(rel));
+		return match lookup_workspace_at(&ws_dir) {
+			WorkspaceLookup::Workspace(ed) => ed,
+			_ => None,
+		};
+	}
+
+	let parent = manifest_dir.parent()?;
+	for ancestor in parent.ancestors() {
+		if let WorkspaceLookup::Workspace(ed) = lookup_workspace_at(ancestor) {
+			return ed;
+		}
+	}
+	None
+}
+
+fn resolve_manifest_edition(
+	manifest_dir: &Path,
+	content: &str,
+) -> &'static str {
+	match parse_manifest_edition(content) {
+		ManifestEdition::Explicit(ed) => ed,
+		ManifestEdition::Workspace { workspace_path } => {
+			resolve_workspace_edition(manifest_dir, workspace_path.as_deref())
+				.unwrap_or(DEFAULT_EDITION)
+		}
+		ManifestEdition::PackageDefault => PACKAGE_DEFAULT_EDITION,
+		ManifestEdition::WorkspaceOnly(ed) => ed.unwrap_or(DEFAULT_EDITION),
+		ManifestEdition::Unrecognized => DEFAULT_EDITION,
+	}
+}
+
+/// Detect the Rust edition for a source file by walking ancestor directories
+/// to the nearest `Cargo.toml` (including `edition.workspace = true` lookup).
+///
+/// Results are cached per directory in memory. Falls back to [`DEFAULT_EDITION`]
+/// (`"2024"`) when no `Cargo.toml` is found or for in-memory snippets.
+pub fn detect_edition(path: &Path) -> &'static str {
+	let Some(start_dir) = starting_dir(path) else {
+		return DEFAULT_EDITION;
+	};
+
+	if let Some(&cached) = edition_cache()
+		.read()
+		.unwrap_or_else(|e| e.into_inner())
+		.get(&start_dir)
+	{
+		return cached;
+	}
+
+	let mut visited = Vec::new();
+	let mut resolved = DEFAULT_EDITION;
+
+	for current in start_dir.ancestors() {
+		if let Some(&cached) = edition_cache()
+			.read()
+			.unwrap_or_else(|e| e.into_inner())
+			.get(current)
+		{
+			resolved = cached;
+			break;
+		}
+
+		visited.push(current.to_path_buf());
+		let manifest_path = current.join("Cargo.toml");
+		if manifest_path.is_file() {
+			resolved = match std::fs::read_to_string(&manifest_path) {
+				Ok(content) => resolve_manifest_edition(current, &content),
+				Err(_) => DEFAULT_EDITION,
+			};
+			break;
+		}
+	}
+
+	let mut cache = edition_cache().write().unwrap_or_else(|e| e.into_inner());
+	for dir in visited {
+		cache.insert(dir, resolved);
+	}
+
+	resolved
+}
+
+fn format_rust_with_edition(
+	source: &str,
+	edition: &str,
+) -> Result<String, String> {
+	let bin = rustfmt_binary();
+	let config = config_options();
+	let temp_dir = std::env::temp_dir();
+	process::run_stdin_with_dir(
+		&bin,
+		&["--edition", edition, "--config", &config],
+		Some(&temp_dir),
+		source,
+		"rustfmt",
+		RUSTFMT_INSTALL_HINT,
+	)
+}
+
+fn format_rust_with_path(source: &str, path: &Path) -> Result<String, String> {
+	let edition = detect_edition(path);
+	format_rust_with_edition(source, edition)
+}
+
+pub fn format_rust(source: &str, file_path: &str) -> Result<String, String> {
+	format_rust_with_path(source, Path::new(file_path))
 }
 
 pub fn format_batch(contents: &[&str]) -> Vec<Result<String, String>> {
+	format_batch_with_edition(contents, DEFAULT_EDITION)
+}
+
+pub fn format_batch_with_paths(
+	files: &[(&str, &Path)],
+) -> Vec<Result<String, String>> {
+	if files.is_empty() {
+		return Vec::new();
+	}
+	if files.len() == 1 {
+		let (content, path) = files[0];
+		return vec![format_rust_with_path(content, path)];
+	}
+
+	let editions: Vec<&'static str> =
+		files.iter().map(|(_, path)| detect_edition(path)).collect();
+
+	let first_edition = editions[0];
+	if editions.iter().all(|&ed| ed == first_edition) {
+		let contents: Vec<&str> = files.iter().map(|(c, _)| *c).collect();
+		return format_batch_with_edition(&contents, first_edition);
+	}
+
+	let mut groups: BTreeMap<&'static str, Vec<usize>> = BTreeMap::new();
+	for (idx, &edition) in editions.iter().enumerate() {
+		groups.entry(edition).or_default().push(idx);
+	}
+
+	let mut results: Vec<Option<Result<String, String>>> =
+		(0..files.len()).map(|_| None).collect();
+	for (edition, indices) in groups {
+		let group_contents: Vec<&str> =
+			indices.iter().map(|&idx| files[idx].0).collect();
+		let group_results = format_batch_with_edition(&group_contents, edition);
+		for (idx, res) in indices.into_iter().zip(group_results) {
+			results[idx] = Some(res);
+		}
+	}
+
+	results
+		.into_iter()
+		.map(|res| res.expect("every batch input must produce a result"))
+		.collect()
+}
+
+fn format_batch_with_edition(
+	contents: &[&str],
+	edition: &'static str,
+) -> Vec<Result<String, String>> {
 	if contents.is_empty() {
 		return Vec::new();
 	}
 	if contents.len() == 1 {
-		return vec![format_rust(contents[0], "input.rs")];
+		return vec![format_rust_with_edition(contents[0], edition)];
 	}
 
-	match format_batch_inner(contents) {
+	match format_batch_inner(contents, edition) {
 		Ok(results) => results,
 		Err(BatchFailure::NeedsIsolate) => {
+			#[cfg(test)]
+			BISECT_FALLBACKS.with(|c| c.set(c.get() + 1));
+
 			let mid = contents.len() / 2;
 			let (left, right) = std::thread::scope(|s| {
-				let h = s.spawn(|| format_batch(&contents[..mid]));
-				let right = format_batch(&contents[mid..]);
+				let h = s.spawn(|| {
+					format_batch_with_edition(&contents[..mid], edition)
+				});
+				let right =
+					format_batch_with_edition(&contents[mid..], edition);
 				let left = h.join().expect("rustfmt bisect thread panicked");
 				(left, right)
 			});
@@ -140,27 +497,34 @@ enum BatchFailure {
 
 fn format_batch_inner(
 	contents: &[&str],
+	edition: &str,
 ) -> Result<Vec<Result<String, String>>, BatchFailure> {
 	let temp_dir =
 		tempfile::tempdir().map_err(|_| BatchFailure::NeedsIsolate)?;
 
 	let mut paths = Vec::with_capacity(contents.len());
 	for (index, content) in contents.iter().enumerate() {
-		let path = temp_dir.path().join(format!("input_{}.rs", index));
+		let path = temp_dir.path().join(format!("input_{index}.rs"));
 		fs_write(&path, content).map_err(|_| BatchFailure::NeedsIsolate)?;
 		paths.push(path);
 	}
 
-	let output = Command::new(rustfmt_binary())
+	let bin = rustfmt_binary();
+	let output = Command::new(&bin)
 		.arg("--edition")
-		.arg("2021")
+		.arg(edition)
 		.arg("--config")
 		.arg(config_options())
 		.args(&paths)
 		.output()
 		.map_err(|e| {
 			if e.kind() == std::io::ErrorKind::NotFound {
-				BatchFailure::ToolMissing(format!("Failed to run rustfmt: {e}"))
+				BatchFailure::ToolMissing(process::command_error(
+					&bin,
+					e,
+					"rustfmt",
+					RUSTFMT_INSTALL_HINT,
+				))
 			} else {
 				BatchFailure::NeedsIsolate
 			}
@@ -188,6 +552,21 @@ fn fs_read(path: &Path) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use std::fs;
+	use tempfile::TempDir;
+
+	const RUST_2024_LET_CHAIN: &str =
+		"fn check(a: Option<i32>) { if let Some(x) = a && x > 0 { println!(\"{x}\"); } }";
+	const RUST_2021_GEN_IDENT: &str =
+		"fn legacy() { let gen = 42; println!(\"{gen}\"); }";
+
+	fn reset_bisect_count() {
+		BISECT_FALLBACKS.with(|c| c.set(0));
+	}
+
+	fn bisect_count() -> usize {
+		BISECT_FALLBACKS.with(|c| c.get())
+	}
 
 	#[test]
 	fn test_format_simple_function() {
@@ -196,6 +575,262 @@ mod tests {
 
 		assert!(result.contains("fn main()"));
 		assert!(result.contains("println!"));
+	}
+
+	#[test]
+	fn test_format_rust_2024_syntax_single_and_batch() {
+		let single = format_rust(RUST_2024_LET_CHAIN, "standalone.rs")
+			.expect("Rust 2024 let-chain should format in single-file mode");
+		assert!(single.contains("if let Some(x) = a"), "{single}");
+		assert!(single.contains("&& x > 0"), "{single}");
+
+		reset_bisect_count();
+		let batched = format_batch(&[
+			RUST_2024_LET_CHAIN,
+			"fn other(b: Option<u8>) { if let Some(v) = b && v == 1 {} }",
+		]);
+		assert_eq!(
+			bisect_count(),
+			0,
+			"Rust 2024 batch must succeed without bisect fallback"
+		);
+		assert_eq!(batched.len(), 2);
+		for res in &batched {
+			let formatted = res.as_ref().expect("Rust 2024 batch item failed");
+			assert!(formatted.contains("if let Some("), "{formatted}");
+		}
+	}
+
+	#[test]
+	fn test_detect_edition_explicit_2021_and_2024() {
+		let root = TempDir::new().unwrap();
+
+		let crate_2015 = root.path().join("crate_2015");
+		fs::create_dir_all(crate_2015.join("src")).unwrap();
+		fs::write(
+			crate_2015.join("Cargo.toml"),
+			"[package]\nname = \"crate_2015\"\nversion = \"0.1.0\"\n",
+		)
+		.unwrap();
+
+		let crate_2018 = root.path().join("crate_2018");
+		fs::create_dir_all(crate_2018.join("src")).unwrap();
+		fs::write(
+			crate_2018.join("Cargo.toml"),
+			"[package]\nname = \"crate_2018\"\nversion = \"0.1.0\"\nedition = \"2018\"\n",
+		)
+		.unwrap();
+
+		let crate_2021 = root.path().join("crate_2021");
+		fs::create_dir_all(crate_2021.join("src/nested")).unwrap();
+		fs::write(
+			crate_2021.join("Cargo.toml"),
+			"[package]\nname = \"crate_2021\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+
+		let crate_2024 = root.path().join("crate_2024");
+		fs::create_dir_all(crate_2024.join("src/nested")).unwrap();
+		fs::write(
+			crate_2024.join("Cargo.toml"),
+			"[package]\nname = \"crate_2024\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+		)
+		.unwrap();
+
+		assert_eq!(detect_edition(&crate_2015.join("src/lib.rs")), "2015");
+		assert_eq!(detect_edition(&crate_2018.join("src/lib.rs")), "2018");
+		assert_eq!(
+			detect_edition(&crate_2021.join("src/nested/lib.rs")),
+			"2021"
+		);
+		assert_eq!(
+			detect_edition(&crate_2024.join("src/nested/lib.rs")),
+			"2024"
+		);
+	}
+
+	#[test]
+	fn test_format_rust_single_file_respects_cargo_toml_edition() {
+		let root = TempDir::new().unwrap();
+		fs::write(
+			root.path().join("Cargo.toml"),
+			"[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+		)
+		.unwrap();
+
+		let crate_2021 = root.path().join("crates/old");
+		fs::create_dir_all(crate_2021.join("src")).unwrap();
+		fs::write(
+			crate_2021.join("Cargo.toml"),
+			"[package]\nname = \"old\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+
+		let crate_2024 = root.path().join("crates/new");
+		fs::create_dir_all(crate_2024.join("src")).unwrap();
+		fs::write(
+			crate_2024.join("Cargo.toml"),
+			"[package]\nname = \"new\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+		)
+		.unwrap();
+
+		let formatted_2021 = RustFormatter
+			.format(RUST_2021_GEN_IDENT, &crate_2021.join("src/lib.rs"))
+			.expect("2021 crate should allow `gen` identifier");
+		assert!(formatted_2021.contains("let gen = 42;"), "{formatted_2021}");
+
+		let formatted_2024 = RustFormatter
+			.format(RUST_2024_LET_CHAIN, &crate_2024.join("src/lib.rs"))
+			.expect("2024 workspace-inherited crate should allow let chains");
+		assert!(formatted_2024.contains("&& x > 0"), "{formatted_2024}");
+	}
+
+	#[test]
+	fn test_detect_edition_workspace_inheritance() {
+		let root = TempDir::new().unwrap();
+		fs::write(
+			root.path().join("Cargo.toml"),
+			"[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+		)
+		.unwrap();
+
+		// Dotted key: edition.workspace = true
+		let member_dotted = root.path().join("crates/member_dotted");
+		fs::create_dir_all(member_dotted.join("src")).unwrap();
+		fs::write(
+			member_dotted.join("Cargo.toml"),
+			"[package]\nname = \"member_dotted\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+		)
+		.unwrap();
+
+		// Inline table: edition = { workspace = true }
+		let member_inline = root.path().join("crates/member_inline");
+		fs::create_dir_all(member_inline.join("src")).unwrap();
+		fs::write(
+			member_inline.join("Cargo.toml"),
+			"[package]\nname = \"member_inline\"\nversion = \"0.1.0\"\nedition = { workspace = true }\n",
+		)
+		.unwrap();
+
+		// Member overriding workspace edition with explicit 2021
+		let member_override = root.path().join("crates/member_override");
+		fs::create_dir_all(member_override.join("src")).unwrap();
+		fs::write(
+			member_override.join("Cargo.toml"),
+			"[package]\nname = \"member_override\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+
+		assert_eq!(detect_edition(&member_dotted.join("src/lib.rs")), "2024");
+		assert_eq!(detect_edition(&member_inline.join("src/lib.rs")), "2024");
+		assert_eq!(detect_edition(&member_override.join("src/lib.rs")), "2021");
+	}
+
+	#[test]
+	fn test_detect_edition_root_package_with_workspace_inheritance() {
+		let root = TempDir::new().unwrap();
+		fs::create_dir_all(root.path().join("src")).unwrap();
+		fs::write(
+			root.path().join("Cargo.toml"),
+			"[package]\nname = \"root_pkg\"\nversion = \"0.1.0\"\nedition.workspace = true\n\n[workspace]\nmembers = [\".\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+		)
+		.unwrap();
+
+		assert_eq!(detect_edition(&root.path().join("src/main.rs")), "2024");
+	}
+
+	#[test]
+	fn test_detect_edition_defaults_without_manifest() {
+		let root = TempDir::new().unwrap();
+		assert_eq!(detect_edition(&root.path().join("standalone.rs")), "2024");
+		assert_eq!(detect_edition(Path::new("")), "2024");
+		assert_eq!(detect_edition(Path::new("nonexistent_snippet.rs")), "2024");
+	}
+
+	#[test]
+	fn test_detect_edition_uses_directory_cache() {
+		let root = TempDir::new().unwrap();
+		let src_dir = root.path().join("src");
+		fs::create_dir_all(&src_dir).unwrap();
+		let manifest = root.path().join("Cargo.toml");
+		fs::write(
+			&manifest,
+			"[package]\nname = \"cached\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+
+		assert_eq!(detect_edition(&src_dir.join("first.rs")), "2021");
+
+		// Remove Cargo.toml on disk; another file in the same crate should hit
+		// the in-memory directory cache without re-reading disk.
+		fs::remove_file(&manifest).unwrap();
+		assert_eq!(detect_edition(&src_dir.join("second.rs")), "2021");
+
+		// A new sibling subdir under the same crate root also hits the cached
+		// crate root entry.
+		let tests_dir = root.path().join("tests");
+		fs::create_dir_all(&tests_dir).unwrap();
+		assert_eq!(detect_edition(&tests_dir.join("it.rs")), "2021");
+	}
+
+	#[test]
+	fn test_format_batch_mixed_editions_no_bisect() {
+		let root = TempDir::new().unwrap();
+
+		let crate_2021 = root.path().join("crate_2021");
+		fs::create_dir_all(crate_2021.join("src")).unwrap();
+		fs::write(
+			crate_2021.join("Cargo.toml"),
+			"[package]\nname = \"crate_2021\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+
+		let crate_2024 = root.path().join("crate_2024");
+		fs::create_dir_all(crate_2024.join("src")).unwrap();
+		fs::write(
+			crate_2024.join("Cargo.toml"),
+			"[package]\nname = \"crate_2024\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+		)
+		.unwrap();
+
+		let p2021_a = crate_2021.join("src/a.rs");
+		let p2024_a = crate_2024.join("src/a.rs");
+		let p2021_b = crate_2021.join("src/b.rs");
+		let p2024_b = crate_2024.join("src/b.rs");
+
+		let s2021_b = "fn second_2021() { let gen = 7; let _ = gen; }";
+		let s2024_b = "fn second_2024(v: Option<i32>) { if let Some(n) = v && n < 10 {} }";
+
+		// Interleave 2021 (`gen` identifier, invalid in 2024) and 2024 (`let`
+		// chains, invalid in 2021) files in a single batch.
+		let inputs: [(&str, &Path); 4] = [
+			(RUST_2021_GEN_IDENT, p2021_a.as_path()),
+			(RUST_2024_LET_CHAIN, p2024_a.as_path()),
+			(s2021_b, p2021_b.as_path()),
+			(s2024_b, p2024_b.as_path()),
+		];
+
+		reset_bisect_count();
+		let results = RustFormatter.format_batch_with_paths(&inputs);
+		assert_eq!(
+			bisect_count(),
+			0,
+			"mixed-edition batch must group by edition without bisect fallback"
+		);
+		assert_eq!(results.len(), 4);
+
+		let r0 = results[0].as_ref().expect("2021 file a should format");
+		let r1 = results[1].as_ref().expect("2024 file a should format");
+		let r2 = results[2].as_ref().expect("2021 file b should format");
+		let r3 = results[3].as_ref().expect("2024 file b should format");
+
+		assert!(r0.contains("let gen = 42;"), "{r0}");
+		assert!(r1.contains("if let Some(x) = a"), "{r1}");
+		assert!(r1.contains("&& x > 0"), "{r1}");
+		assert!(r2.contains("fn second_2021()"), "{r2}");
+		assert!(r2.contains("let gen = 7;"), "{r2}");
+		assert!(r3.contains("fn second_2024("), "{r3}");
+		assert!(r3.contains("&& n < 10"), "{r3}");
 	}
 
 	#[test]
@@ -234,8 +869,10 @@ mod tests {
 			"this is not rust at all {{{",
 			"fn b(){}",
 		];
+		reset_bisect_count();
 		let batched = format_batch(&sources);
 
+		assert!(bisect_count() > 0, "invalid source should trigger bisect");
 		assert_eq!(batched.len(), sources.len());
 		assert!(batched[0].is_ok(), "valid file a must succeed");
 		assert!(batched[1].is_err(), "invalid file must fail");

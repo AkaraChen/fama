@@ -238,9 +238,15 @@ fn format_batch_chunk(
 		return stats;
 	}
 
-	let refs: Vec<&str> = contents.iter().map(String::as_str).collect();
-	for ((file, original), formatted) in
-		kept.iter().zip(&contents).zip(fmt.format_batch(&refs))
+	let inputs: Vec<(&str, &Path)> = contents
+		.iter()
+		.zip(&kept)
+		.map(|(content, file)| (content.as_str(), file.as_path()))
+		.collect();
+	for ((file, original), formatted) in kept
+		.iter()
+		.zip(&contents)
+		.zip(fmt.format_batch_with_paths(&inputs))
 	{
 		let result = formatted.and_then(|formatted| {
 			let changed = formatted != *original;
@@ -900,5 +906,57 @@ mod tests {
 		let formatted = format_content(notebook, "notebook.ipynb").unwrap();
 		assert!(formatted.contains("x = 1 + 2"), "{formatted}");
 		assert!(formatted.contains("def f(a, b):"), "{formatted}");
+	}
+
+	#[test]
+	fn test_format_files_rust_mixed_editions_workspace() {
+		let root = TempDir::new().unwrap();
+		fs::write(
+			root.path().join("Cargo.toml"),
+			"[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nedition = \"2024\"\n",
+		)
+		.unwrap();
+
+		let crate_2021 = root.path().join("crates/old");
+		fs::create_dir_all(crate_2021.join("src")).unwrap();
+		fs::write(
+			crate_2021.join("Cargo.toml"),
+			"[package]\nname = \"old\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+		)
+		.unwrap();
+		let file_2021 = crate_2021.join("src/lib.rs");
+		fs::write(&file_2021, "fn old(){let gen=1;let _=gen;}").unwrap();
+
+		let crate_2024 = root.path().join("crates/modern");
+		fs::create_dir_all(crate_2024.join("src")).unwrap();
+		fs::write(
+			crate_2024.join("Cargo.toml"),
+			"[package]\nname = \"modern\"\nversion = \"0.1.0\"\nedition.workspace = true\n",
+		)
+		.unwrap();
+		let file_2024 = crate_2024.join("src/lib.rs");
+		fs::write(
+			&file_2024,
+			"fn modern(a:Option<i32>){if let Some(x)=a&&x>0{}}",
+		)
+		.unwrap();
+
+		let stats =
+			format_files(&[file_2021.clone(), file_2024.clone()], false, false);
+		assert!(
+			stats.errors.is_empty(),
+			"unexpected errors: {:?}",
+			stats.errors
+		);
+		assert_eq!(stats.formatted, 2);
+
+		let content_2021 = fs::read_to_string(&file_2021).unwrap();
+		let content_2024 = fs::read_to_string(&file_2024).unwrap();
+		assert!(content_2021.contains("let gen = 1;"), "{content_2021}");
+		assert!(
+			content_2024.contains("if let Some(x) = a"),
+			"{content_2024}"
+		);
+		assert!(content_2024.contains("&& x > 0"), "{content_2024}");
 	}
 }
