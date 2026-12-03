@@ -6,13 +6,19 @@
 //! runtime the right fit; measured 13x faster per file than the wasmi
 //! interpreter this crate used previously.
 
+mod chunker;
+
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use fama_common::{Formatter, IndentStyle, CONFIG};
-use wasmtime::{Engine, Linker, Memory, Module, Store, TypedFunc};
+use rayon::prelude::*;
+use wasmtime::{
+	Caller, Engine, Linker, Memory, Module, Store, StoreLimits,
+	StoreLimitsBuilder, TypedFunc,
+};
 
 /// Zstd-compressed embedded clang-format WASM binary
 const CLANG_FORMAT_WASM_ZST: &[u8] =
@@ -53,8 +59,50 @@ fn generate_style_config() -> String {
 	)
 }
 
+/// Maximum captured stderr bytes per formatting call (for diagnostics on trap).
+const MAX_STDERR_BYTES: usize = 4096;
+
+/// Upper bound on linear memory growth per WASM instance (1 GiB). Prevents a
+/// pathological input from growing across multiple rayon workers and exhausting
+/// host RAM.
+const MAX_INSTANCE_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
+
+/// Linear memory high-water mark above which a thread-local WASM instance is
+/// dropped after finishing a file so its pages are returned to the OS.
+const MAX_RETAINED_MEMORY_BYTES: usize = 128 * 1024 * 1024;
+
 /// Store context for the WASM instance
-struct StoreCtx;
+struct StoreCtx {
+	memory: Option<Memory>,
+	stderr: Vec<u8>,
+	limits: StoreLimits,
+}
+
+impl StoreCtx {
+	fn new() -> Self {
+		Self {
+			memory: None,
+			stderr: Vec::new(),
+			limits: StoreLimitsBuilder::new()
+				.memory_size(MAX_INSTANCE_MEMORY_BYTES)
+				.build(),
+		}
+	}
+
+	fn clear_stderr(&mut self) {
+		self.stderr.clear();
+	}
+
+	fn stderr_summary(&self) -> Option<String> {
+		let text = String::from_utf8_lossy(&self.stderr);
+		let trimmed = text.trim();
+		if trimmed.is_empty() {
+			None
+		} else {
+			Some(trimmed.to_string())
+		}
+	}
+}
 
 // Counter of instance creations on this thread, for asserting reuse in tests
 #[cfg(test)]
@@ -110,7 +158,7 @@ fn define_imports(linker: &mut Linker<StoreCtx>) -> Result<(), String> {
 		.func_wrap("wasi_snapshot_preview1", "fd_close", fd1)
 		.map_err(|e| format!("Failed to add fd_close: {}", e))?;
 	linker
-		.func_wrap("wasi_snapshot_preview1", "fd_write", fd4)
+		.func_wrap("wasi_snapshot_preview1", "fd_write", fd_write)
 		.map_err(|e| format!("Failed to add fd_write: {}", e))?;
 	linker
 		.func_wrap("wasi_snapshot_preview1", "fd_read", fd4)
@@ -137,7 +185,9 @@ fn define_imports(linker: &mut Linker<StoreCtx>) -> Result<(), String> {
 	// Emscripten runtime hooks
 	linker
 		.func_wrap("env", "emscripten_notify_memory_growth", |_: i32| {})
-		.map_err(|e| format!("Failed to add emscripten_notify_memory_growth: {}", e))?;
+		.map_err(|e| {
+			format!("Failed to add emscripten_notify_memory_growth: {}", e)
+		})?;
 	linker
 		.func_wrap("env", "__syscall_getcwd", fd2)
 		.map_err(|e| format!("Failed to add __syscall_getcwd: {}", e))?;
@@ -163,8 +213,48 @@ fn define_imports(linker: &mut Linker<StoreCtx>) -> Result<(), String> {
 	Ok(())
 }
 
-fn proc_exit(_code: i32) -> wasmtime::Result<()> {
-	wasmtime::bail!("proc_exit called")
+fn fd_write(
+	mut caller: Caller<'_, StoreCtx>,
+	fd: i32,
+	iovs: i32,
+	iovs_len: i32,
+	nwritten: i32,
+) -> i32 {
+	// Only handle stdout/stderr; other file descriptors fail with EBADF (-1).
+	if fd != 1 && fd != 2 {
+		return -1;
+	}
+	let Some(memory) = caller.data().memory else {
+		return -1;
+	};
+	let mut total: u32 = 0;
+	for i in 0..iovs_len.max(0) {
+		let base = (iovs as usize).saturating_add((i as usize) * 8);
+		let mut hdr = [0u8; 8];
+		if memory.read(&caller, base, &mut hdr).is_err() {
+			return -1;
+		}
+		let ptr = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+		let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+		if fd == 2 && len > 0 {
+			let remaining =
+				MAX_STDERR_BYTES.saturating_sub(caller.data().stderr.len());
+			let capture = len.min(remaining);
+			if capture > 0 {
+				let mut buf = vec![0u8; capture];
+				if memory.read(&caller, ptr, &mut buf).is_ok() {
+					caller.data_mut().stderr.extend_from_slice(&buf);
+				}
+			}
+		}
+		total = total.saturating_add(len as u32);
+	}
+	let _ = memory.write(&mut caller, nwritten as usize, &total.to_le_bytes());
+	0
+}
+
+fn proc_exit(code: i32) -> wasmtime::Result<()> {
+	wasmtime::bail!("proc_exit({code}) called")
 }
 
 fn fd1(_a: i32) -> i32 {
@@ -243,7 +333,15 @@ fn with_reused_instance<R>(
 
 		let result = f(reusable.as_mut().unwrap());
 		if result.is_ok() {
-			*slot = reusable.take();
+			if let Some(inst) = reusable.take() {
+				// Release instances whose linear memory grew unusually large
+				// so worker threads do not pin hundreds of MiB permanently.
+				if inst.memory.data_size(&inst.store)
+					<= MAX_RETAINED_MEMORY_BYTES
+				{
+					*slot = Some(inst);
+				}
+			}
 		}
 		result
 	})
@@ -253,7 +351,8 @@ fn with_reused_instance<R>(
 fn create_instance() -> Result<ReusableInstance, String> {
 	let cached = get_cached_module();
 
-	let mut store = Store::new(&cached.engine, StoreCtx);
+	let mut store = Store::new(&cached.engine, StoreCtx::new());
+	store.limiter(|ctx| &mut ctx.limits);
 
 	// Instantiate the module (the start function runs automatically)
 	let instance = cached
@@ -263,6 +362,7 @@ fn create_instance() -> Result<ReusableInstance, String> {
 	let memory = instance
 		.get_memory(&mut store, "memory")
 		.ok_or_else(|| "Failed to get memory export".to_string())?;
+	store.data_mut().memory = Some(memory);
 
 	macro_rules! typed {
 		($name:literal, $params:ty => $results:ty) => {
@@ -304,8 +404,7 @@ fn create_instance() -> Result<ReusableInstance, String> {
 	let style_ptr = write_string_to_memory(&mut reusable, &style)?;
 	let style_len = style.len() as i32;
 
-	reusable
-		.set_style_and_free(style_ptr, style_len, set_style)?;
+	reusable.set_style_and_free(style_ptr, style_len, set_style)?;
 
 	Ok(reusable)
 }
@@ -426,17 +525,29 @@ impl Formatter for ClangFormatter {
 	}
 }
 
-/// Format code using clang-format WASM
+/// Resolve the assumed filename passed to `clang-format`.
 ///
-/// # Arguments
-/// * `content` - The source code to format
-/// * `path` - The file path (used to determine language)
-///
-/// # Returns
-/// * `Ok(String)` - The formatted code
-/// * `Err(String)` - Error message if formatting failed
-pub fn format_file(content: &str, path: &str) -> Result<String, String> {
+/// For `.h` headers that clearly contain no Objective-C constructs, passing
+/// `.hpp` avoids LLVM `guessLanguage()`'s redundant full-file
+/// `ObjCHeaderStyleGuesser` parse pass while keeping identical C/C++ formatting.
+fn effective_assumed_path<'a>(content: &str, path: &'a str) -> Cow<'a, str> {
+	let p = Path::new(path);
+	if p.extension().and_then(|e| e.to_str()) == Some("h")
+		&& !chunker::might_be_objc_header(content)
+	{
+		let mut owned = path.to_string();
+		owned.push_str("pp");
+		Cow::Owned(owned)
+	} else {
+		Cow::Borrowed(path)
+	}
+}
+
+/// Format a single unit of source code via the thread-local WASM instance.
+fn format_single_wasm(content: &str, path: &str) -> Result<String, String> {
 	with_reused_instance(|inst| {
+		inst.store.data_mut().clear_stderr();
+
 		// Write input strings to WASM memory
 		let code_ptr = write_string_to_memory(inst, content)?;
 		let code_len = content.len() as i32;
@@ -445,10 +556,18 @@ pub fn format_file(content: &str, path: &str) -> Result<String, String> {
 		let filename_len = path.len() as i32;
 
 		// Call format
-		let status = inst
-			.wasm_format
-			.call(&mut inst.store, (code_ptr, code_len, filename_ptr, filename_len))
-			.map_err(|e| format!("Failed to call wasm_format: {}", e))?;
+		let status =
+			inst.wasm_format
+				.call(
+					&mut inst.store,
+					(code_ptr, code_len, filename_ptr, filename_len),
+				)
+				.map_err(|e| match inst.store.data().stderr_summary() {
+					Some(stderr) => {
+						format!("Failed to call wasm_format: {e} (stderr: {stderr})")
+					}
+					None => format!("Failed to call wasm_format: {e}"),
+				})?;
 
 		// Free input memory
 		inst.free
@@ -475,6 +594,51 @@ pub fn format_file(content: &str, path: &str) -> Result<String, String> {
 			_ => Err(format!("Unknown status code: {}", status)),
 		}
 	})
+}
+
+/// Format code using clang-format WASM
+///
+/// # Arguments
+/// * `content` - The source code to format
+/// * `path` - The file path (used to determine language)
+///
+/// # Returns
+/// * `Ok(String)` - The formatted code
+/// * `Err(String)` - Error message if formatting failed
+pub fn format_file(content: &str, path: &str) -> Result<String, String> {
+	let assumed = effective_assumed_path(content, path);
+	let ext = Path::new(path).extension().and_then(|e| e.to_str());
+
+	if chunker::is_c_preprocessor_extension(ext) {
+		if let Some(chunks) = chunker::plan_chunks(content) {
+			let line_ending = chunker::line_ending_str(content);
+			let formatted_chunks: Result<Vec<String>, String> = chunks
+				.par_iter()
+				.map(|chunk| {
+					if chunk.body.trim().is_empty() {
+						Ok(chunk.body.to_string())
+					} else {
+						format_single_wasm(chunk.body, &assumed)
+					}
+				})
+				.collect();
+			let formatted_chunks = formatted_chunks?;
+
+			let mut out = String::with_capacity(content.len() + 64);
+			for (chunk, formatted) in chunks.iter().zip(formatted_chunks) {
+				out.push_str(&formatted);
+				if !chunk.is_last && !formatted.ends_with('\n') {
+					out.push_str(line_ending);
+				}
+				if chunk.preserve_blank_line {
+					out.push_str(line_ending);
+				}
+			}
+			return Ok(out);
+		}
+	}
+
+	format_single_wasm(content, &assumed)
 }
 
 /// Read the result (or error message) written by the last `wasm_format` call
@@ -650,5 +814,206 @@ mod tests {
 		);
 		assert_eq!(ClangFormatter.linguist_languages("m"), &["Objective-C"]);
 		assert!(ClangFormatter.linguist_languages("cpp").is_empty());
+	}
+
+	#[test]
+	fn test_large_heavy_cpp_header_no_trap_and_idempotent() {
+		// Reproduces the exact `fmt/test/gtest/gtest/gtest.h` (464 KB) failure
+		// mode: nested `#ifndef` include guards combined with a 22-branch
+		// `#ifdef`/`#elif` platform ladder and nested `#if` conditionals
+		// (pp_branch_product >= 2640) plus 450 KB+ of heavy template C++.
+		// Without PP-aware chunking, LLVM's `UnwrappedLineParser::parse()`
+		// multiplies branch counts across the file, exhausts WASM32's 2 GiB
+		// linear memory, and traps with `wasm trap: unreachable`.
+		let mut src = String::with_capacity(500 * 1024);
+		src.push_str(
+			"#ifndef AMALGAMATED_GTEST_H_\n\
+			 #define AMALGAMATED_GTEST_H_\n\
+			 #include <cstddef>\n\
+			 #include <vector>\n\n\
+			 #ifndef AMALGAMATED_INTERNAL_H_\n\
+			 #define AMALGAMATED_INTERNAL_H_\n\n\
+			 #ifndef AMALGAMATED_PORT_H_\n\
+			 #define AMALGAMATED_PORT_H_\n\n\
+			 #ifndef AMALGAMATED_PORT_ARCH_H_\n\
+			 #define AMALGAMATED_PORT_ARCH_H_\n\
+			 #ifdef __CYGWIN__\n\
+			 # define OS_CYGWIN 1\n\
+			 #elif defined(_WIN32)\n\
+			 # define OS_WINDOWS 1\n\
+			 # ifdef _WIN32_WCE\n\
+			 #  define OS_WIN_MOBILE 1\n\
+			 # elif defined(WINAPI_FAMILY)\n\
+			 #  if WINAPI_PARTITION_A\n\
+			 #   define OS_WIN_A 1\n\
+			 #  elif WINAPI_PARTITION_B\n\
+			 #   define OS_WIN_B 1\n\
+			 #  elif WINAPI_PARTITION_C\n\
+			 #   define OS_WIN_C 1\n\
+			 #  elif WINAPI_PARTITION_D\n\
+			 #   define OS_WIN_D 1\n\
+			 #  else\n\
+			 #   define OS_WIN_DEFAULT 1\n\
+			 #  endif\n\
+			 # else\n\
+			 #  define OS_WIN_DESKTOP 1\n\
+			 # endif\n",
+		);
+		for i in 0..20 {
+			src.push_str(&format!(
+				"#elif defined(__PLAT_{i}__)\n# define OS_PLAT_{i} 1\n"
+			));
+		}
+		src.push_str(
+			"#endif\n\
+			 #endif\n\n\
+			 #if FEAT_A\n\
+			 # define MODE 1\n\
+			 #elif FEAT_B\n\
+			 # define MODE 2\n\
+			 #elif FEAT_C\n\
+			 # define MODE 3\n\
+			 #else\n\
+			 # define MODE 4\n\
+			 #endif\n\n\
+			 #if OUTER_ALT\n\
+			 int alt_val = 1;\n\
+			 #else\n\
+			 int alt_val = 2;\n\
+			 #endif\n\n",
+		);
+
+		// Add >450 KB of realistic template-heavy C++ (including digit
+		// separators, raw strings, and a clang-format off block).
+		src.push_str(
+			"// clang-format off\n\
+			 static const int kRawTable[] = {1,  2,   3,    4};\n\
+			 // clang-format on\n\n",
+		);
+		for i in 0..1300 {
+			src.push_str(&format!(
+				"namespace testing_{i} {{\n\
+				 template <typename T, typename U = std::vector<T>>\n\
+				 class MatcherImpl_{i} {{\n\
+				 public:\n\
+				 explicit MatcherImpl_{i}(int limit=1'000'000):limit_(limit){{}}\n\
+				 bool match(const T& x,const U& ys) const {{\n\
+				 const char* raw = R\"delim({{unbalanced ( [)delim\";\n\
+				 return (int)ys.size()<limit_&&raw!=nullptr&&x==x;\n\
+				 }}\n\
+				 private:\n\
+				 int limit_;\n\
+				 }};\n\
+				 }} // namespace testing_{i}\n\n"
+			));
+		}
+		src.push_str("#endif\n#endif\n#endif\n");
+
+		assert!(
+			src.len() > 400 * 1024,
+			"reproducer must exceed 400 KB, got {} bytes",
+			src.len()
+		);
+		assert!(
+			chunker::pp_branch_product(&src) >= 1000,
+			"expected extreme PP branch product, got {}",
+			chunker::pp_branch_product(&src)
+		);
+
+		let once = ClangFormatter
+			.format(&src, Path::new("gtest.h"))
+			.expect("large heavy C++ header should format without trapping");
+		assert!(
+			once.contains("int limit = 1'000'000"),
+			"expected C++ template body to be formatted"
+		);
+		assert!(
+			once.contains("static const int kRawTable[] = {1,  2,   3,    4};"),
+			"clang-format off block must be preserved verbatim"
+		);
+
+		let twice = ClangFormatter
+			.format(&once, Path::new("gtest.h"))
+			.expect("second pass should succeed");
+		assert_eq!(
+			once, twice,
+			"formatting large C++ header must be idempotent"
+		);
+	}
+
+	#[test]
+	fn test_chunked_matches_single_shot_formatting() {
+		let mut src = String::from(
+			"#ifndef SAMPLE_H_\n\
+			 #define SAMPLE_H_\n\n\
+			 #include <vector>\n\
+			 #include <algorithm>\n\n\
+			 #if OPT_A\n\
+			 #define VAL 1\n\
+			 #elif OPT_B\n\
+			 #define VAL 2\n\
+			 #elif OPT_C\n\
+			 #if SUB_1\n\
+			 #define VAL 3\n\
+			 #elif SUB_2\n\
+			 #define VAL 4\n\
+			 #else\n\
+			 #define VAL 5\n\
+			 #endif\n\
+			 #elif OPT_D\n\
+			 #define VAL 6\n\
+			 #elif OPT_E\n\
+			 #define VAL 7\n\
+			 #else\n\
+			 #define VAL 8\n\
+			 #endif\n\n",
+		);
+		// Enough lines so prod (6 * 3 = 18) * lines >= 16_000 triggers chunking
+		// while still being fast enough for single-shot comparison.
+		for i in 0..160 {
+			src.push_str(&format!(
+				"template <typename T>\n\
+				 int compute_{i}(const T* ptr,int n){{\n\
+				 int sum=0;\n\
+				 for(int k=0;k<n;++k){{sum+=k;}}\n\
+				 return ptr?sum:0;\n\
+				 }}\n\n"
+			));
+		}
+		src.push_str("#endif // SAMPLE_H_\n");
+
+		assert!(
+			chunker::plan_chunks(&src).is_some(),
+			"fixture should activate chunked formatting"
+		);
+
+		let chunked = format_file(&src, "sample.h")
+			.expect("chunked formatting should succeed");
+		let single_shot = format_single_wasm(&src, "sample.hpp")
+			.expect("single-shot formatting should succeed");
+		assert_eq!(
+			chunked, single_shot,
+			"chunked formatting must match single-shot clang-format byte-for-byte"
+		);
+
+		let twice = format_file(&chunked, "sample.h")
+			.expect("second pass should succeed");
+		assert_eq!(chunked, twice, "chunked formatting must be idempotent");
+	}
+
+	#[test]
+	fn test_objc_header_preserves_objc_detection() {
+		let objc_h = "@interface Greeter : NSObject\n- (void)sayHello:(NSString *)name;\n@end\n";
+		assert_eq!(
+			effective_assumed_path(objc_h, "Greeter.h").as_ref(),
+			"Greeter.h"
+		);
+		let formatted = format_file(objc_h, "Greeter.h")
+			.expect("ObjC header should format cleanly");
+		assert!(formatted.contains("@interface Greeter"), "{formatted}");
+
+		let cpp_h =
+			"#ifndef FOO_H\n#define FOO_H\nint add(int a,int b);\n#endif\n";
+		assert_eq!(effective_assumed_path(cpp_h, "foo.h").as_ref(), "foo.hpp");
 	}
 }
