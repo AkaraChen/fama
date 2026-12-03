@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Maximum bytes read when disambiguating shared or content-guarded extensions.
 const DISAMBIGUATION_PREFIX_BYTES: usize = 4096;
@@ -111,7 +112,7 @@ pub fn format_files(
 	let mut batch_groups: HashMap<usize, (&'static dyn Formatter, Vec<&PathBuf>)> =
 		HashMap::new();
 	let mut other_files: Vec<(&PathBuf, Option<&'static dyn Formatter>)> =
-		Vec::new();
+		Vec::with_capacity(files.len());
 	let mut pre_stats = FormatStats::default();
 
 	for file in files {
@@ -157,9 +158,22 @@ pub fn format_files(
 		}
 	}
 
+	// Single-file fast path: avoid metadata probing and Rayon pool startup.
+	if batch_groups.is_empty() && other_files.len() <= 1 {
+		for (file, fmt) in other_files {
+			let result = format_file_with_formatter(file, fmt, check)
+				.map_err(|e| e.to_string());
+			record(&mut pre_stats, file, result, debug);
+		}
+		return pre_stats;
+	}
+
 	// Longest-processing-time-first ordering for single-file formatters so large
 	// files (e.g. megabyte C/TS bundles) start immediately instead of trailing.
-	let mut sized_others: Vec<(&PathBuf, Option<&'static dyn Formatter>, u64)> =
+	// Note: we dispatch via a shared AtomicUsize index rather than slice
+	// `.par_iter()`, because Rayon splits slices into contiguous chunks of
+	// ~N/(2*threads) which would otherwise pack all largest files onto thread 0.
+	let sized_others: Vec<(&PathBuf, Option<&'static dyn Formatter>, u64)> =
 		if other_files.len() > 1 {
 			let mut v: Vec<(&PathBuf, Option<&'static dyn Formatter>, u64)> =
 				other_files
@@ -179,37 +193,56 @@ pub fn format_files(
 				.collect()
 		};
 
-	let (batched_stats, other_stats) = rayon::join(
-		|| {
-			let groups: Vec<(&'static dyn Formatter, Vec<&PathBuf>)> =
-				batch_groups.into_values().collect();
-			let workers = rayon::current_num_threads().max(1);
-			groups
-				.into_par_iter()
-				.map(|(fmt, group)| {
-					let chunk_size =
-						group.len().div_ceil(workers).clamp(1, BATCH_SIZE);
-					group
-						.par_chunks(chunk_size)
-						.map(|chunk| format_batch_chunk(fmt, chunk, check, debug))
-						.reduce(FormatStats::default, FormatStats::merge)
-				})
-				.reduce(FormatStats::default, FormatStats::merge)
-		},
-		|| {
-			sized_others
-				.par_iter()
-				.fold(FormatStats::default, |mut stats, (file, fmt, _)| {
+	let has_batched = !batch_groups.is_empty();
+	let run_batched = || {
+		let groups: Vec<(&'static dyn Formatter, Vec<&PathBuf>)> =
+			batch_groups.into_values().collect();
+		let workers = rayon::current_num_threads().max(1);
+		groups
+			.into_par_iter()
+			.map(|(fmt, group)| {
+				let chunk_size =
+					group.len().div_ceil(workers).clamp(1, BATCH_SIZE);
+				group
+					.par_chunks(chunk_size)
+					.map(|chunk| format_batch_chunk(fmt, chunk, check, debug))
+					.reduce(FormatStats::default, FormatStats::merge)
+			})
+			.reduce(FormatStats::default, FormatStats::merge)
+	};
+
+	let run_others = || {
+		let next = AtomicUsize::new(0);
+		let workers = rayon::current_num_threads()
+			.max(1)
+			.min(sized_others.len());
+		(0..workers)
+			.into_par_iter()
+			.with_max_len(1)
+			.map(|_| {
+				let mut stats = FormatStats::default();
+				loop {
+					let idx = next.fetch_add(1, Ordering::Relaxed);
+					let Some((file, fmt, _)) = sized_others.get(idx) else {
+						break;
+					};
 					let result = format_file_with_formatter(file, *fmt, check)
 						.map_err(|e| e.to_string());
 					record(&mut stats, file, result, debug);
-					stats
-				})
-				.reduce(FormatStats::default, FormatStats::merge)
-		},
-	);
+				}
+				stats
+			})
+			.reduce(FormatStats::default, FormatStats::merge)
+	};
 
-	let _ = &mut sized_others;
+	let (batched_stats, other_stats) = if !has_batched {
+		(FormatStats::default(), run_others())
+	} else if sized_others.is_empty() {
+		(run_batched(), FormatStats::default())
+	} else {
+		rayon::join(run_batched, run_others)
+	};
+
 	pre_stats.merge(batched_stats).merge(other_stats)
 }
 

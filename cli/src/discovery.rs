@@ -46,7 +46,7 @@ impl Drop for FlushGuard<'_> {
 
 /// Walk a directory respecting .gitignore rules, filtering by glob patterns.
 /// `None` matches every supported file; `Some(patterns)` matches if ANY pattern matches.
-fn walk_with_pattern(
+fn walk_with_pattern_unsorted(
 	base: &Path,
 	patterns: Option<&[glob::Pattern]>,
 ) -> Result<Vec<PathBuf>, String> {
@@ -69,7 +69,15 @@ fn walk_with_pattern(
 		})
 	});
 
-	let mut files = collected.into_inner().unwrap();
+	Ok(collected.into_inner().unwrap())
+}
+
+#[cfg(test)]
+fn walk_with_pattern(
+	base: &Path,
+	patterns: Option<&[glob::Pattern]>,
+) -> Result<Vec<PathBuf>, String> {
+	let mut files = walk_with_pattern_unsorted(base, patterns)?;
 	files.sort();
 	Ok(files)
 }
@@ -114,7 +122,7 @@ pub fn discover_files_multi(patterns: &[&str]) -> Result<Vec<PathBuf>, String> {
 				}
 			} else if path.is_dir() {
 				// Directory path - walk from there
-				files.extend(walk_with_pattern(&path, None)?);
+				files.extend(walk_with_pattern_unsorted(&path, None)?);
 				continue;
 			}
 			// Path doesn't exist, fall through to glob attempt
@@ -126,9 +134,12 @@ pub fn discover_files_multi(patterns: &[&str]) -> Result<Vec<PathBuf>, String> {
 	}
 
 	if walk_all {
-		files.extend(walk_with_pattern(Path::new("."), None)?);
+		files.extend(walk_with_pattern_unsorted(Path::new("."), None)?);
 	} else if !glob_patterns.is_empty() {
-		files.extend(walk_with_pattern(Path::new("."), Some(&glob_patterns))?);
+		files.extend(walk_with_pattern_unsorted(
+			Path::new("."),
+			Some(&glob_patterns),
+		)?);
 	}
 
 	files.sort();
