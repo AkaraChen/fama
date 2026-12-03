@@ -9,6 +9,47 @@ use clap::Parser;
 use rayon::prelude::*;
 use std::path::Path;
 
+// Use mimalloc to eliminate system malloc lock contention across Rayon worker
+// threads allocating Biome CSTs and Ruff ASTs.
+//
+// Target exclusions:
+// - `windows-gnu` (MinGW): libmimalloc-sys (mimalloc v3) relies on MSVC
+//   `#pragma comment(linker)` / `#pragma const_seg(".CRT$XLB")` TLS hooks that
+//   MinGW GCC ignores, and upstream CI only validates MSVC on Windows.
+// - Linux targets where `alejandra 3.1.0` (linked via `fama-builtin`) already
+//   registers `mimalloc::MiMalloc` as the crate graph's `#[global_allocator]`,
+//   so defining a second one here would fail to link with a conflict error.
+#[cfg(not(any(
+	all(target_os = "windows", target_env = "gnu"),
+	all(
+		target_arch = "aarch64",
+		target_vendor = "unknown",
+		target_os = "linux",
+		target_env = "musl"
+	),
+	all(
+		target_arch = "arm",
+		target_vendor = "unknown",
+		target_os = "linux",
+		target_env = "musl",
+		target_abi = "eabihf"
+	),
+	all(
+		target_arch = "x86",
+		target_vendor = "unknown",
+		target_os = "linux",
+		target_env = "musl"
+	),
+	all(
+		target_arch = "x86_64",
+		target_vendor = "unknown",
+		target_os = "linux",
+		any(target_env = "gnu", target_env = "musl")
+	),
+)))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "fama")]
 #[command(about = "A code formatter for many languages", long_about = None)]

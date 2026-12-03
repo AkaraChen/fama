@@ -25,6 +25,14 @@ rayon = "1.11"
 pathdiff = "0.2"
 linguist = { version = "0.1.18", default-features = false }
 
+# Use mimalloc on all platforms except:
+# - `windows-gnu` (MinGW): GCC ignores the MSVC `#pragma comment(linker)` /
+#   `#pragma const_seg(".CRT$XLB")` TLS hooks in libmimalloc-sys (mimalloc v3).
+# - Linux targets where `alejandra 3.1.0` (a dependency of `fama-builtin`)
+#   already defines `#[global_allocator]` as `mimalloc::MiMalloc`.
+[target.'cfg(not(any(all(target_os = "windows", target_env = "gnu"), all(target_arch = "aarch64", target_vendor = "unknown", target_os = "linux", target_env = "musl"), all(target_arch = "arm", target_vendor = "unknown", target_os = "linux", target_env = "musl", target_abi = "eabihf"), all(target_arch = "x86", target_vendor = "unknown", target_os = "linux", target_env = "musl"), all(target_arch = "x86_64", target_vendor = "unknown", target_os = "linux", any(target_env = "gnu", target_env = "musl")))))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+
 [dev-dependencies]
 tempfile = "3.14"
 

@@ -17,9 +17,11 @@ use biome_js_parser::{parse, JsParserOptions};
 use biome_json_parser::parse_json;
 use biome_json_syntax::JsonFileSource;
 
+use biome_analyze::context::RuleContext;
+use biome_analyze::options::{PreferredIndentation, PreferredQuote};
 use biome_analyze::{
-	ActionCategory, AnalysisFilter, AnalyzerOptions, ControlFlow,
-	RuleCategoriesBuilder, RuleFilter, RuleMeta, SourceActionKind,
+	ActionCategory, AnalysisFilter, AnalyzerOptions, ControlFlow, Rule,
+	RuleCategoriesBuilder, RuleFilter, RuleMeta, ServiceBag, SourceActionKind,
 };
 use biome_js_analyze::assist::source::organize_imports::OrganizeImports;
 use biome_js_analyze::JsAnalyzerServices;
@@ -84,7 +86,59 @@ static ORGANIZE_IMPORTS_FILTER: [RuleFilter<'static>; 1] = [RuleFilter::Rule(
 static SHARED_MODULE_GRAPH: OnceLock<Arc<ModuleGraph>> = OnceLock::new();
 static SHARED_PROJECT_LAYOUT: OnceLock<Arc<ProjectLayout>> = OnceLock::new();
 
-fn sort_imports(
+struct DirectOrganizeState {
+	services: ServiceBag,
+	analyzer_options: AnalyzerOptions,
+	rule_options: <OrganizeImports as Rule>::Options,
+}
+
+impl Default for DirectOrganizeState {
+	fn default() -> Self {
+		Self {
+			services: ServiceBag::default(),
+			analyzer_options: AnalyzerOptions::default(),
+			rule_options: Default::default(),
+		}
+	}
+}
+
+thread_local! {
+	static DIRECT_ORGANIZE_STATE: DirectOrganizeState = DirectOrganizeState::default();
+}
+
+/// Fast path for `OrganizeImports` that invokes the rule directly on the root
+/// `JsModule`, avoiding per-file `RuleRegistry` construction, full-file
+/// suppression token scanning, and full-AST traversal.
+fn sort_imports_direct(root: &AnyJsRoot) -> Option<AnyJsRoot> {
+	let AnyJsRoot::JsModule(module) = root else {
+		return None;
+	};
+
+	DIRECT_ORGANIZE_STATE.with(|state| {
+		let ctx = RuleContext::<OrganizeImports>::new(
+			module,
+			root,
+			&state.services,
+			&[],
+			state.analyzer_options.file_path.as_path(),
+			&state.rule_options,
+			PreferredQuote::default(),
+			PreferredQuote::default(),
+			PreferredIndentation::default(),
+			None,
+			false,
+		)
+		.ok()?;
+
+		let issues = OrganizeImports::run(&ctx)?;
+		let action = OrganizeImports::action(&ctx, &issues)?;
+		AnyJsRoot::cast(action.mutation.commit())
+	})
+}
+
+/// Full analyzer path used only when the source contains `biome-ignore`
+/// suppression comments so suppression semantics match Biome identically.
+fn sort_imports_via_analyzer(
 	root: &AnyJsRoot,
 	source_type: JsFileSource,
 	file_path: &str,
@@ -135,6 +189,19 @@ fn sort_imports(
 	sorted_root
 }
 
+fn sort_imports(
+	source: &str,
+	root: &AnyJsRoot,
+	source_type: JsFileSource,
+	file_path: &str,
+) -> Option<AnyJsRoot> {
+	if source.contains("biome-ignore") {
+		sort_imports_via_analyzer(root, source_type, file_path)
+	} else {
+		sort_imports_direct(root)
+	}
+}
+
 fn line_width_from_hint(print_width: usize) -> LineWidth {
 	let width = if print_width == 0 {
 		BIOME_LINE_WIDTH
@@ -145,7 +212,7 @@ fn line_width_from_hint(print_width: usize) -> LineWidth {
 		.unwrap_or_else(|_| LineWidth::try_from(BIOME_LINE_WIDTH).unwrap())
 }
 
-pub(crate) fn js_format_options(source_type: JsFileSource) -> JsFormatOptions {
+fn build_js_format_options(source_type: JsFileSource) -> JsFormatOptions {
 	JsFormatOptions::new(source_type)
 		.with_indent_style(BIOME_INDENT_STYLE)
 		.with_indent_width(IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap())
@@ -155,6 +222,33 @@ pub(crate) fn js_format_options(source_type: JsFileSource) -> JsFormatOptions {
 		.with_trailing_commas(BIOME_TRAILING_COMMAS)
 		.with_semicolons(BIOME_SEMICOLONS)
 		.with_bracket_spacing(BracketSpacing::from(BIOME_BRACKET_SPACING))
+}
+
+static JS_MODULE_FORMAT_OPTIONS: OnceLock<JsFormatOptions> = OnceLock::new();
+static TS_FORMAT_OPTIONS: OnceLock<JsFormatOptions> = OnceLock::new();
+static JSX_FORMAT_OPTIONS: OnceLock<JsFormatOptions> = OnceLock::new();
+static TSX_FORMAT_OPTIONS: OnceLock<JsFormatOptions> = OnceLock::new();
+
+pub(crate) fn js_format_options(source_type: JsFileSource) -> JsFormatOptions {
+	if source_type == JsFileSource::js_module() {
+		JS_MODULE_FORMAT_OPTIONS
+			.get_or_init(|| build_js_format_options(JsFileSource::js_module()))
+			.clone()
+	} else if source_type == JsFileSource::ts() {
+		TS_FORMAT_OPTIONS
+			.get_or_init(|| build_js_format_options(JsFileSource::ts()))
+			.clone()
+	} else if source_type == JsFileSource::jsx() {
+		JSX_FORMAT_OPTIONS
+			.get_or_init(|| build_js_format_options(JsFileSource::jsx()))
+			.clone()
+	} else if source_type == JsFileSource::tsx() {
+		TSX_FORMAT_OPTIONS
+			.get_or_init(|| build_js_format_options(JsFileSource::tsx()))
+			.clone()
+	} else {
+		build_js_format_options(source_type)
+	}
 }
 
 fn format_js_with_options(
@@ -172,10 +266,11 @@ fn format_js_with_options(
 	}
 
 	let root = parsed.tree();
-	let sorted = if should_sort_imports
-		&& (source.contains("import") || source.contains("from"))
-	{
-		sort_imports(&root, source_type, file_path)
+	// Every import/export clause handled by OrganizeImports (`import ... from`,
+	// `export ... from`) requires a `from` token; bare `import "x"` is never
+	// modified on its own.
+	let sorted = if should_sort_imports && source.contains("from") {
+		sort_imports(source, &root, source_type, file_path)
 	} else {
 		None
 	};
@@ -254,22 +349,53 @@ pub fn format_tsx(source: &str, file_path: &str) -> Result<String, String> {
 	format_js_family(source, file_path, JsFileSource::tsx(), "TSX")
 }
 
+static JSON_FORMAT_OPTIONS: OnceLock<
+	biome_json_formatter::context::JsonFormatOptions,
+> = OnceLock::new();
+static JSONC_FORMAT_OPTIONS: OnceLock<
+	biome_json_formatter::context::JsonFormatOptions,
+> = OnceLock::new();
+static HTML_FORMAT_OPTIONS: OnceLock<
+	biome_html_formatter::context::HtmlFormatOptions,
+> = OnceLock::new();
+static GRAPHQL_FORMAT_OPTIONS: OnceLock<
+	biome_graphql_formatter::context::GraphqlFormatOptions,
+> = OnceLock::new();
+
+fn build_json_format_options(
+	source_type: JsonFileSource,
+) -> biome_json_formatter::context::JsonFormatOptions {
+	biome_json_formatter::context::JsonFormatOptions::new(source_type)
+		.with_indent_style(BIOME_INDENT_STYLE)
+		.with_indent_width(IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap())
+		.with_line_width(LineWidth::try_from(BIOME_LINE_WIDTH).unwrap())
+		.with_line_ending(BIOME_LINE_ENDING)
+}
+
+fn cached_json_options(
+	allow_comments: bool,
+) -> biome_json_formatter::context::JsonFormatOptions {
+	if allow_comments {
+		JSONC_FORMAT_OPTIONS
+			.get_or_init(|| {
+				build_json_format_options(JsonFileSource::json_allow_comments(
+					"jsonc",
+				))
+			})
+			.clone()
+	} else {
+		JSON_FORMAT_OPTIONS
+			.get_or_init(|| build_json_format_options(JsonFileSource::json()))
+			.clone()
+	}
+}
+
 pub fn format_json(source: &str, _file_path: &str) -> Result<String, String> {
-	format_json_internal(
-		source,
-		JsonFileSource::json(),
-		false,
-		LineWidth::try_from(BIOME_LINE_WIDTH).unwrap(),
-	)
+	format_json_internal(source, cached_json_options(false), false)
 }
 
 pub fn format_jsonc(source: &str, _file_path: &str) -> Result<String, String> {
-	format_json_internal(
-		source,
-		JsonFileSource::json_allow_comments("jsonc"),
-		true,
-		LineWidth::try_from(BIOME_LINE_WIDTH).unwrap(),
-	)
+	format_json_internal(source, cached_json_options(true), true)
 }
 
 pub(crate) fn format_embedded_json(
@@ -279,41 +405,25 @@ pub(crate) fn format_embedded_json(
 ) -> Result<String, String> {
 	let line_width = line_width_from_hint(print_width);
 	if allow_comments {
-		format_json_internal(
-			source,
-			JsonFileSource::json_allow_comments("jsonc"),
-			true,
-			line_width,
-		)
+		let options = cached_json_options(true).with_line_width(line_width);
+		format_json_internal(source, options, true)
 	} else {
-		format_json_internal(source, JsonFileSource::json(), false, line_width)
-			.or_else(|_| {
-				format_json_internal(
-					source,
-					JsonFileSource::json_allow_comments("jsonc"),
-					true,
-					line_width,
-				)
-			})
+		let json_options =
+			cached_json_options(false).with_line_width(line_width);
+		format_json_internal(source, json_options, false).or_else(|_| {
+			let jsonc_options =
+				cached_json_options(true).with_line_width(line_width);
+			format_json_internal(source, jsonc_options, true)
+		})
 	}
 }
 
 fn format_json_internal(
 	source: &str,
-	source_type: JsonFileSource,
+	options: biome_json_formatter::context::JsonFormatOptions,
 	allow_comments: bool,
-	line_width: LineWidth,
 ) -> Result<String, String> {
 	use biome_json_parser::JsonParserOptions;
-
-	let options =
-		biome_json_formatter::context::JsonFormatOptions::new(source_type)
-			.with_indent_style(BIOME_INDENT_STYLE)
-			.with_indent_width(
-				IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap(),
-			)
-			.with_line_width(line_width)
-			.with_line_ending(BIOME_LINE_ENDING);
 
 	let parser_options = if allow_comments {
 		JsonParserOptions::default().with_allow_comments()
@@ -339,10 +449,16 @@ fn format_json_internal(
 }
 
 pub fn format_html(source: &str, _file_path: &str) -> Result<String, String> {
-	let options = biome_html_formatter::context::HtmlFormatOptions::default()
-		.with_indent_style(BIOME_INDENT_STYLE)
-		.with_indent_width(IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap())
-		.with_line_width(LineWidth::try_from(BIOME_LINE_WIDTH).unwrap());
+	let options = HTML_FORMAT_OPTIONS
+		.get_or_init(|| {
+			biome_html_formatter::context::HtmlFormatOptions::default()
+				.with_indent_style(BIOME_INDENT_STYLE)
+				.with_indent_width(
+					IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap(),
+				)
+				.with_line_width(LineWidth::try_from(BIOME_LINE_WIDTH).unwrap())
+		})
+		.clone();
 
 	let parsed = parse_html(source, HtmlParseOptions::default());
 
@@ -365,14 +481,17 @@ pub fn format_graphql(
 	source: &str,
 	_file_path: &str,
 ) -> Result<String, String> {
-	let options =
-		biome_graphql_formatter::context::GraphqlFormatOptions::default()
-			.with_indent_style(BIOME_INDENT_STYLE)
-			.with_indent_width(
-				IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap(),
-			)
-			.with_line_width(LineWidth::try_from(BIOME_LINE_WIDTH).unwrap())
-			.with_line_ending(BIOME_LINE_ENDING);
+	let options = GRAPHQL_FORMAT_OPTIONS
+		.get_or_init(|| {
+			biome_graphql_formatter::context::GraphqlFormatOptions::default()
+				.with_indent_style(BIOME_INDENT_STYLE)
+				.with_indent_width(
+					IndentWidth::try_from(BIOME_INDENT_WIDTH).unwrap(),
+				)
+				.with_line_width(LineWidth::try_from(BIOME_LINE_WIDTH).unwrap())
+				.with_line_ending(BIOME_LINE_ENDING)
+		})
+		.clone();
 
 	let parsed = parse_graphql(source);
 
@@ -567,6 +686,56 @@ import a from "package-a";
 			polyfill_pos < a_pos,
 			"Side-effect imports should maintain their position. Got: {}",
 			result
+		);
+	}
+
+	#[test]
+	fn test_sort_imports_direct_matches_analyzer() {
+		let cases = [
+			(
+				JsFileSource::ts(),
+				"import z from \"./local\";\nimport a from \"pkg-a\";\nimport { c, a as a1, b } from \"pkg-b\";\nexport { z1, a1 as a2 } from \"./re\";\nexport * from \"node:fs\";\nconst x = 1;\n",
+			),
+			(
+				JsFileSource::js_module(),
+				"import \"./polyfill\";\nimport b from \"b\";\nimport a from \"a\";\n",
+			),
+			(
+				JsFileSource::tsx(),
+				"import type { B, A } from \"./types\";\nimport React from \"react\";\nexport const App = () => <div />;\n",
+			),
+			(
+				JsFileSource::js_module(),
+				"import a from \"a\";\nimport b from \"b\";\nexport const alreadySorted = a + b;\n",
+			),
+		];
+
+		for (source_type, src) in cases {
+			let parsed = parse(src, source_type, JsParserOptions::default());
+			assert!(!parsed.has_errors(), "parse error on test case:\n{src}");
+			let root = parsed.tree();
+
+			let direct = sort_imports_direct(&root)
+				.map(|r| r.syntax().to_string());
+			let via_analyzer =
+				sort_imports_via_analyzer(&root, source_type, "test.ts")
+					.map(|r| r.syntax().to_string());
+			assert_eq!(
+				direct, via_analyzer,
+				"direct OrganizeImports diverged from full analyzer on:\n{src}"
+			);
+		}
+	}
+
+	#[test]
+	fn test_sort_imports_respects_biome_ignore_suppression() {
+		let source = "// biome-ignore assist/source/organizeImports: keep order\nimport z from \"./local\";\nimport a from \"package-a\";\n";
+		let result = format_typescript(source, "test.ts").unwrap();
+		let local_pos = result.find("./local").unwrap();
+		let pkg_pos = result.find("package-a").unwrap();
+		assert!(
+			local_pos < pkg_pos,
+			"biome-ignore suppression should preserve import order. Got:\n{result}"
 		);
 	}
 }

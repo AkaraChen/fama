@@ -2221,6 +2221,7 @@ dependencies = [
  "goffi",
  "ignore",
  "linguist",
+ "mimalloc",
  "pathdiff",
  "rayon",
  "ruby-fmt",

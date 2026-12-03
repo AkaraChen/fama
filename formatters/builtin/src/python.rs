@@ -7,6 +7,7 @@ use ruff_python_formatter::{
 	format_module_source, PyFormatOptions, QuoteStyle as RuffQuoteStyle,
 };
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// Formatter implementation for Python via Ruff.
 pub struct PythonFormatter;
@@ -40,15 +41,25 @@ const RUFF_QUOTE_STYLE: RuffQuoteStyle = match CONFIG.quote_style {
 	fama_common::QuoteStyle::Double => RuffQuoteStyle::Double,
 };
 
-pub fn format_python(source: &str, _file_path: &str) -> Result<String, String> {
-	let options = PyFormatOptions::default()
-		.with_indent_style(RUFF_INDENT_STYLE)
-		.with_indent_width(IndentWidth::try_from(RUFF_INDENT_WIDTH).unwrap())
-		.with_line_width(LineWidth::try_from(RUFF_LINE_WIDTH).unwrap())
-		.with_line_ending(RUFF_LINE_ENDING)
-		.with_quote_style(RUFF_QUOTE_STYLE);
+static PY_FORMAT_OPTIONS: OnceLock<PyFormatOptions> = OnceLock::new();
 
-	format_module_source(source, options)
+fn py_format_options() -> PyFormatOptions {
+	PY_FORMAT_OPTIONS
+		.get_or_init(|| {
+			PyFormatOptions::default()
+				.with_indent_style(RUFF_INDENT_STYLE)
+				.with_indent_width(
+					IndentWidth::try_from(RUFF_INDENT_WIDTH).unwrap(),
+				)
+				.with_line_width(LineWidth::try_from(RUFF_LINE_WIDTH).unwrap())
+				.with_line_ending(RUFF_LINE_ENDING)
+				.with_quote_style(RUFF_QUOTE_STYLE)
+		})
+		.clone()
+}
+
+pub fn format_python(source: &str, _file_path: &str) -> Result<String, String> {
+	format_module_source(source, py_format_options())
 		.map(|printed| printed.into_code())
 		.map_err(|e| format!("Python formatting error: {}", e))
 }
