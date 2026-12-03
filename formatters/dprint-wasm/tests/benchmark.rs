@@ -74,14 +74,14 @@ fn probe_and_benchmark_dprint_plugins() {
 			wasm_path: "/tmp/fama-dprint-bench/terraform.wasm",
 			sample_path: "main.tf",
 			sample_code: "resource \"aws_instance\"   \"web\"{\nami=\"ami-123\"\ninstance_type=\"t3.micro\"\n}\n",
-			existing: Some(&goffi::FORMATTER),
+			existing: Some(&goffi::HclFormatter),
 		},
 		BenchCase {
 			label: "buildifier (Starlark)",
 			wasm_path: "/tmp/fama-dprint-bench/buildifier.wasm",
 			sample_path: "BUILD.bazel",
 			sample_code: "rust_binary(\nname=\"app\",\nsrcs=[\"main.rs\",\"lib.rs\"],\n)\n",
-			existing: Some(&goffi::FORMATTER),
+			existing: Some(&goffi::StarlarkFormatter),
 		},
 		BenchCase {
 			label: "ruff (Python)",

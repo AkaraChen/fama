@@ -68,6 +68,7 @@ pub trait Formatter: Sync {
 	fn needs_content_check(&self, ext: &str) -> bool { !self.linguist_languages(ext).is_empty() }
 	fn format(&self, content: &str, path: &Path) -> Result<String, String>;
 	fn supports_batch(&self) -> bool { false }
+	fn batch_is_parallel(&self) -> bool { false }
 	fn format_batch(&self, contents: &[&str]) -> Vec<Result<String, String>>;
 	fn exported_config(&self) -> Option<ExportedConfig> { None }
 	fn precompile(&self, _output_dir: &Path) -> Option<Result<PathBuf, String>> { None }
@@ -85,15 +86,14 @@ Centralized `FormatConfig` in `common/src/lib.rs` with go-fmt style defaults:
 
 ### Go FFI (goffi)
 
-The `goffi` crate provides both Shell and Go formatting via CGO:
+The `goffi` crate exports per-language `Formatter` statics via `goffi::FORMATTERS` backed by CGO:
 
-- Go source in `formatters/goffi/go/`
-- Wraps `mvdan.cc/sh/v3/syntax` for shell formatting
-- Wraps `go/format` for Go formatting
-- Compiled as static library (`libgoffi.a`) and linked into the binary
-- Rust FFI bindings in `formatters/goffi/src/lib.rs`
+- Go source in `formatters/goffi/go/formatter.go`
+- Batched (`supports_batch() == true`, `batch_is_parallel() == true`): Go (`go/format` via `FormatGoBatch`), Shell (`mvdan.cc/sh/v3/syntax` via `FormatShellBatch`), HCL/Terraform (`hclwrite` via `FormatHclBatch`), parallelized inside Go via an LPT goroutine worker pool over a single FFI crossing
+- Single-file: Starlark/Bazel (`buildifier`), CUE (`cue/format`), Jsonnet (`go-jsonnet`), and Rego (`opa/v1/format`)
+- Compiled as a static library (`libgoffi.a`) and linked into the binary
+- Rust FFI bindings and `FORMATTERS` in `formatters/goffi/src/lib.rs`
 - `build.rs` handles Go compilation and library linking
-- Pre-compiled libraries are checked in for supported platforms
 
 ## Testing
 

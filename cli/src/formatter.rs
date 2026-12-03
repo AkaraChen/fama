@@ -15,6 +15,11 @@ const DISAMBIGUATION_PREFIX_BYTES: usize = 4096;
 /// amortize process startup further but hold more content in memory.
 const BATCH_SIZE: usize = 64;
 
+/// Number of files formatted per internally-parallel batch invocation (e.g.
+/// Go FFI worker pool). Large enough to fold typical repositories into a single
+/// FFI crossing while still bounding peak memory on very large repositories.
+const PARALLEL_BATCH_SIZE: usize = 2048;
+
 /// Statistics collected during formatting
 #[derive(Default)]
 pub struct FormatStats {
@@ -187,12 +192,25 @@ pub fn format_files(
 			groups
 				.into_par_iter()
 				.map(|(fmt, group)| {
-					let chunk_size =
-						group.len().div_ceil(workers).clamp(1, BATCH_SIZE);
-					group
-						.par_chunks(chunk_size)
-						.map(|chunk| format_batch_chunk(fmt, chunk, check, debug))
-						.reduce(FormatStats::default, FormatStats::merge)
+					if fmt.batch_is_parallel() {
+						group
+							.chunks(PARALLEL_BATCH_SIZE)
+							.map(|chunk| {
+								format_parallel_batch_chunk(
+									fmt, chunk, check, debug,
+								)
+							})
+							.fold(FormatStats::default(), FormatStats::merge)
+					} else {
+						let chunk_size =
+							group.len().div_ceil(workers).clamp(1, BATCH_SIZE);
+						group
+							.par_chunks(chunk_size)
+							.map(|chunk| {
+								format_batch_chunk(fmt, chunk, check, debug)
+							})
+							.reduce(FormatStats::default, FormatStats::merge)
+					}
 				})
 				.reduce(FormatStats::default, FormatStats::merge)
 		},
@@ -248,18 +266,82 @@ fn format_batch_chunk(
 		.zip(&contents)
 		.zip(fmt.format_batch_with_paths(&inputs))
 	{
-		let result = formatted.and_then(|formatted| {
-			let changed = formatted != *original;
-			if changed && !check {
-				fs::write(file, formatted)
-					.map_err(|e| format!("{}: {}", file.display(), e))?;
-			}
-			Ok(changed)
-		});
+		let result = formatted
+			.map_err(|e| format!("{}: {}", file.display(), e))
+			.and_then(|formatted| {
+				let changed = formatted != *original;
+				if changed && !check {
+					fs::write(file, formatted)
+						.map_err(|e| format!("{}: {}", file.display(), e))?;
+				}
+				Ok(changed)
+			});
 		record(&mut stats, file, result, debug);
 	}
 
 	stats
+}
+
+/// Format a large chunk of same-language files for a formatter whose
+/// `format_batch` already parallelizes internally: read files in parallel,
+/// perform a single batch call, and compare/write results in parallel.
+fn format_parallel_batch_chunk(
+	fmt: &dyn Formatter,
+	files: &[&PathBuf],
+	check: bool,
+	debug: bool,
+) -> FormatStats {
+	let reads: Vec<(&PathBuf, std::io::Result<String>)> = files
+		.par_iter()
+		.map(|&file| (file, fs::read_to_string(file)))
+		.collect();
+
+	let mut stats = FormatStats::default();
+	let mut contents: Vec<String> = Vec::with_capacity(files.len());
+	let mut kept: Vec<&PathBuf> = Vec::with_capacity(files.len());
+
+	for (file, read_res) in reads {
+		match read_res {
+			Ok(content) => {
+				contents.push(content);
+				kept.push(file);
+			}
+			Err(e) => record(&mut stats, file, Err(e.to_string()), debug),
+		}
+	}
+
+	if contents.is_empty() {
+		return stats;
+	}
+
+	let inputs: Vec<(&str, &Path)> = contents
+		.iter()
+		.zip(&kept)
+		.map(|(content, file)| (content.as_str(), file.as_path()))
+		.collect();
+	let formatted_all = fmt.format_batch_with_paths(&inputs);
+
+	let write_stats = kept
+		.par_iter()
+		.zip(contents.par_iter())
+		.zip(formatted_all.into_par_iter())
+		.fold(FormatStats::default, |mut local, ((file, original), formatted)| {
+			let result = formatted
+				.map_err(|e| format!("{}: {}", file.display(), e))
+				.and_then(|formatted| {
+					let changed = formatted != *original;
+					if changed && !check {
+						fs::write(file, formatted)
+							.map_err(|e| format!("{}: {}", file.display(), e))?;
+					}
+					Ok(changed)
+				});
+			record(&mut local, file, result, debug);
+			local
+		})
+		.reduce(FormatStats::default, FormatStats::merge);
+
+	stats.merge(write_stats)
 }
 
 /// Format a single file using an already-resolved `Formatter`
@@ -958,5 +1040,52 @@ mod tests {
 			"{content_2024}"
 		);
 		assert!(content_2024.contains("&& x > 0"), "{content_2024}");
+	}
+
+	#[test]
+	fn test_format_files_goffi_batch_error_isolation() {
+		let temp_dir = TempDir::new().unwrap();
+
+		let good_go = temp_dir.path().join("good.go");
+		let bad_go = temp_dir.path().join("bad.go");
+		let clean_go = temp_dir.path().join("clean.go");
+		let good_sh = temp_dir.path().join("good.sh");
+		let bad_sh = temp_dir.path().join("bad.sh");
+		let good_tf = temp_dir.path().join("good.tf");
+		let bad_tf = temp_dir.path().join("bad.tf");
+
+		fs::write(&good_go, "package main\nfunc main(){}\n").unwrap();
+		fs::write(&bad_go, "package main\nfunc (((\n").unwrap();
+		fs::write(&clean_go, "package clean\n\nvar x = 1\n").unwrap();
+		fs::write(&good_sh, "echo   \"hi\"\n").unwrap();
+		fs::write(&bad_sh, "if true; then\n").unwrap();
+		fs::write(&good_tf, "a=\"b\"\n").unwrap();
+		fs::write(&bad_tf, "resource \"x\" { a =\n").unwrap();
+
+		let files = vec![
+			good_go.clone(),
+			bad_go.clone(),
+			clean_go.clone(),
+			good_sh.clone(),
+			bad_sh.clone(),
+			good_tf.clone(),
+			bad_tf.clone(),
+		];
+
+		let stats = format_files(&files, false, false);
+		assert_eq!(stats.formatted, 3, "errors: {:?}", stats.errors);
+		assert_eq!(stats.unchanged, 1);
+		assert_eq!(stats.errors.len(), 3, "errors: {:?}", stats.errors);
+
+		assert_eq!(
+			fs::read_to_string(&good_go).unwrap(),
+			"package main\n\nfunc main() {}\n"
+		);
+		assert_eq!(
+			fs::read_to_string(&bad_go).unwrap(),
+			"package main\nfunc (((\n"
+		);
+		assert_eq!(fs::read_to_string(&good_sh).unwrap(), "echo \"hi\"\n");
+		assert_eq!(fs::read_to_string(&good_tf).unwrap(), "a = \"b\"\n");
 	}
 }

@@ -35,18 +35,19 @@ impl Registry {
 				+ fama_process::FORMATTERS.len()
 				+ fama_topiary::FORMATTERS.len()
 				+ fama_dprint_wasm::FORMATTERS.len()
-				+ 6,
+				+ goffi::FORMATTERS.len()
+				+ 5,
 		);
 		formatters.extend_from_slice(fama_builtin::FORMATTERS);
 		formatters.extend_from_slice(fama_web::FORMATTERS);
 		formatters.extend_from_slice(fama_process::FORMATTERS);
 		formatters.extend_from_slice(fama_topiary::FORMATTERS);
 		formatters.extend_from_slice(fama_dprint_wasm::FORMATTERS);
+		formatters.extend_from_slice(goffi::FORMATTERS);
 		formatters.extend_from_slice(&[
 			&fama_clang::FORMATTER,
 			&fama_dart::FORMATTER,
 			&fama_swift::FORMATTER,
-			&goffi::FORMATTER,
 			&ruby_fmt::FORMATTER,
 			&fama_kotlin_worker::FORMATTER,
 		]);
@@ -256,7 +257,7 @@ mod tests {
 	#[test]
 	fn test_registry_has_no_collisions_and_all_formatters() {
 		let reg = registry();
-		assert_eq!(reg.all().len(), 49);
+		assert_eq!(reg.all().len(), 55);
 	}
 
 	#[test]
@@ -392,33 +393,54 @@ mod tests {
 			assert_eq!(resolve_name(path), Some("clang"), "{path}");
 		}
 
-		for path in [
-			"test.sh",
-			"test.bash",
-			"test.zsh",
-			"main.go",
-			"test.hcl",
-			"main.tf",
-			"variables.tfvars",
-			"defs.bzl",
-			"script.star",
-			"cfg.cue",
-			"main.jsonnet",
-			"lib.libsonnet",
-			"policy.rego",
-		] {
-			assert_eq!(resolve_name(path), Some("goffi"), "{path}");
+		assert_eq!(resolve_name("main.go"), Some("go"));
+		assert!(registry()
+			.resolve(Path::new("main.go"))
+			.unwrap()
+			.1
+			.supports_batch());
+
+		for path in ["test.sh", "test.bash", "test.zsh"] {
+			assert_eq!(resolve_name(path), Some("shell"), "{path}");
+			assert!(
+				registry()
+					.resolve(Path::new(path))
+					.unwrap()
+					.1
+					.supports_batch(),
+				"{path}"
+			);
+		}
+
+		for path in ["test.hcl", "main.tf", "variables.tfvars"] {
+			assert_eq!(resolve_name(path), Some("hcl"), "{path}");
+			assert!(
+				registry()
+					.resolve(Path::new(path))
+					.unwrap()
+					.1
+					.supports_batch(),
+				"{path}"
+			);
 		}
 
 		for path in [
+			"defs.bzl",
+			"script.star",
 			"BUILD",
 			"BUILD.bazel",
 			"WORKSPACE",
 			"WORKSPACE.bazel",
 			"MODULE.bazel",
 		] {
-			assert_eq!(resolve_name(path), Some("goffi"), "{path}");
+			assert_eq!(resolve_name(path), Some("starlark"), "{path}");
 		}
+
+		assert_eq!(resolve_name("cfg.cue"), Some("cue"));
+		for path in ["main.jsonnet", "lib.libsonnet"] {
+			assert_eq!(resolve_name(path), Some("jsonnet"), "{path}");
+		}
+		assert_eq!(resolve_name("policy.rego"), Some("rego"));
 	}
 
 	#[test]

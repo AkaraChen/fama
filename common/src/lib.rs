@@ -198,6 +198,14 @@ pub trait Formatter: Sync {
 		false
 	}
 
+	/// Whether `format_batch` already parallelizes work internally (e.g. a Go
+	/// worker pool behind a single FFI crossing). When `true`, the CLI avoids
+	/// splitting the group across Rayon workers and instead passes larger
+	/// chunks in a single call to eliminate oversubscription and FFI contention.
+	fn batch_is_parallel(&self) -> bool {
+		false
+	}
+
 	/// Format a batch of files in one invocation (only called when `supports_batch()` is true).
 	fn format_batch(&self, contents: &[&str]) -> Vec<Result<String, String>> {
 		contents
