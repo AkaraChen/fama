@@ -1,18 +1,24 @@
-//! Native pure-Rust MDX (`.mdx`) formatter using `markdown-rs`, Biome, and
-//! `dprint-plugin-markdown`.
+//! Native pure-Rust MDX (`.mdx`) formatter using `markdown-rs` and
+//! `oxc_formatter_*`.
 
-use biome_diagnostics::Diagnostic as _;
-use biome_js_parser::{parse as parse_js, JsParserOptions};
-use biome_js_syntax::{
-	AnyJsExpression, AnyJsModuleItem, AnyJsRoot, AnyJsStatement, AnyJsxChild,
-	AnyJsxTag, JsFileSource, JsxExpressionChild, JsxTagExpression,
-};
-use biome_rowan::{AstNode, AstNodeList};
 use fama_common::{Formatter, LineEnding, CONFIG};
 use markdown::mdast::{
 	MdxJsxFlowElement, MdxJsxTextElement, Node, Toml, Yaml,
 };
 use markdown::{Constructs, MdxExpressionKind, MdxSignal, ParseOptions};
+use oxc_ast::ast::{
+	Expression, JSXChild, JSXExpression, Program, Statement,
+};
+use oxc_formatter::{
+	ExpressionLayout, ExpressionRoot, JsEmbeddedIn, JsRoot, ProgramLayout,
+	ProgramSemicolons,
+};
+use oxc_formatter_core::{
+	Document, FormatOptions, FormatSession, InputKind,
+	LineEnding as OxcLineEnding,
+};
+use oxc_parser::Parser;
+use oxc_span::{GetSpan, SourceType};
 use std::path::Path;
 
 /// Formatter implementation for MDX (`.mdx`) files.
@@ -97,71 +103,52 @@ fn parse_mdx_ast(
 }
 
 fn parse_esm_signal(value: &str) -> MdxSignal {
-	let parsed = parse_js(value, JsFileSource::jsx(), JsParserOptions::default());
+	crate::oxc::with_allocator(|allocator| {
+		let parsed = Parser::new(allocator, value, SourceType::jsx()).parse();
 
-	// Check whether any already-parsed top-level item is not import/export.
-	if let Some(module) = parsed.tree().as_js_module() {
-		for item in module.items() {
-			let allowed = matches!(
-				item,
-				AnyJsModuleItem::JsImport(_)
-					| AnyJsModuleItem::JsExport(_)
-					| AnyJsModuleItem::AnyJsStatement(
-						AnyJsStatement::JsEmptyStatement(_)
-					)
-			);
-			let bogus = matches!(
-				item,
-				AnyJsModuleItem::AnyJsStatement(
-					AnyJsStatement::JsBogusStatement(_)
-				)
-			);
-			if !allowed && (!bogus || !parsed.has_errors()) {
-				let offset =
-					usize::from(item.syntax().text_trimmed_range().start());
+		// Check whether any already-parsed top-level item is not import/export.
+		for stmt in &parsed.program.body {
+			let allowed = stmt.is_module_declaration()
+				|| matches!(stmt, Statement::EmptyStatement(_));
+			if !allowed {
+				let offset = stmt.span().start as usize;
 				return MdxSignal::Error(
 					"Unexpected non-import/export statement in MDX ESM block"
 						.to_string(),
 					offset,
-					Box::new("biome".to_string()),
+					Box::new("oxc".to_string()),
 					Box::new("esm-statement".to_string()),
 				);
 			}
 		}
-	}
 
-	if parsed.has_errors() {
-		let diag = parsed
-			.diagnostics()
-			.iter()
-			.find(|d| d.is_error())
-			.or_else(|| parsed.diagnostics().first());
-		let msg = diag
-			.map(|d| format!("{}", d.message))
-			.unwrap_or_else(|| "ESM parse error".to_string());
-		let span = diag.and_then(|d| d.location().span);
-		let trimmed_end = value.trim_end().len();
-		let at_eof = span.is_none_or(|r| {
-			usize::from(r.start()) >= trimmed_end
-				|| usize::from(r.end()) >= value.len()
-		});
-		if at_eof {
-			return MdxSignal::Eof(
+		if let Some(diag) = parsed.diagnostics.first() {
+			let msg = diag.to_string();
+			let span = diag.labels.first().map(|l| {
+				(l.offset() as usize, (l.offset() + l.len()) as usize)
+			});
+			let trimmed_end = value.trim_end().len();
+			let at_eof = span.is_none_or(|(start, end)| {
+				start >= trimmed_end || end >= value.len()
+			});
+			if at_eof {
+				return MdxSignal::Eof(
+					msg,
+					Box::new("oxc".to_string()),
+					Box::new("parse-error".to_string()),
+				);
+			}
+			let offset = span.map_or(0, |(start, _)| start);
+			return MdxSignal::Error(
 				msg,
-				Box::new("biome".to_string()),
+				offset,
+				Box::new("oxc".to_string()),
 				Box::new("parse-error".to_string()),
 			);
 		}
-		let offset = span.map_or(0, |r| usize::from(r.start()));
-		return MdxSignal::Error(
-			msg,
-			offset,
-			Box::new("biome".to_string()),
-			Box::new("parse-error".to_string()),
-		);
-	}
 
-	MdxSignal::Ok
+		MdxSignal::Ok
+	})
 }
 
 fn parse_expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
@@ -179,57 +166,53 @@ fn parse_expression_signal(value: &str, kind: &MdxExpressionKind) -> MdxSignal {
 	};
 
 	let wrapped = format!("{prefix}{value}{suffix}");
-	let parsed =
-		parse_js(&wrapped, JsFileSource::jsx(), JsParserOptions::default());
+	crate::oxc::with_allocator(|allocator| {
+		let parsed =
+			Parser::new(allocator, &wrapped, SourceType::jsx()).parse();
 
-	if !parsed.has_errors() {
-		return MdxSignal::Ok;
-	}
+		let Some(diag) = parsed.diagnostics.first() else {
+			return MdxSignal::Ok;
+		};
 
-	let diag = parsed
-		.diagnostics()
-		.iter()
-		.find(|d| d.is_error())
-		.or_else(|| parsed.diagnostics().first());
-	let msg = diag
-		.map(|d| format!("{}", d.message))
-		.unwrap_or_else(|| "Expression parse error".to_string());
-	let span = diag.and_then(|d| d.location().span);
-	let value_end = prefix.len() + value.len();
+		let msg = diag.to_string();
+		let span = diag.labels.first().map(|l| {
+			(l.offset() as usize, (l.offset() + l.len()) as usize)
+		});
+		let value_end = prefix.len() + value.len();
 
-	let at_or_past_end = span.is_none_or(|r| {
-		usize::from(r.start()) >= value_end || usize::from(r.end()) > value_end
-	});
+		let at_or_past_end = span
+			.is_none_or(|(start, end)| start >= value_end || end > value_end);
 
-	if at_or_past_end {
-		MdxSignal::Eof(
-			msg,
-			Box::new("biome".to_string()),
-			Box::new("parse-error".to_string()),
-		)
-	} else {
-		let offset = span
-			.map(|r| usize::from(r.start()).saturating_sub(prefix.len()))
-			.unwrap_or(0);
-		MdxSignal::Error(
-			msg,
-			offset,
-			Box::new("biome".to_string()),
-			Box::new("parse-error".to_string()),
-		)
-	}
+		if at_or_past_end {
+			MdxSignal::Eof(
+				msg,
+				Box::new("oxc".to_string()),
+				Box::new("parse-error".to_string()),
+			)
+		} else {
+			let offset = span
+				.map(|(start, _)| start.saturating_sub(prefix.len()))
+				.unwrap_or(0);
+			MdxSignal::Error(
+				msg,
+				offset,
+				Box::new("oxc".to_string()),
+				Box::new("parse-error".to_string()),
+			)
+		}
+	})
 }
 
 fn is_empty_or_comment_only_jsx_expr(value: &str) -> bool {
 	let wrapped = format!("<>{{{value}}}</>");
-	let parsed =
-		parse_js(&wrapped, JsFileSource::jsx(), JsParserOptions::default());
-	if parsed.has_errors() {
-		return false;
-	}
-	extract_jsx_expression_child(&parsed.tree())
-		.map(|child| child.expression().is_none())
-		.unwrap_or(false)
+	crate::oxc::with_allocator(|allocator| {
+		let parsed =
+			Parser::new(allocator, &wrapped, SourceType::jsx()).parse();
+		if !parsed.diagnostics.is_empty() {
+			return false;
+		}
+		is_empty_jsx_expression_in_fragment(&parsed.program)
+	})
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,7 +287,7 @@ fn format_mdx_inner(
 					.position
 					.as_ref()
 					.ok_or_else(|| "Missing position on ESM node".to_string())?;
-				let text = format_esm_with_biome(&esm.value)?;
+				let text = format_esm_with_oxc(&esm.value)?;
 				segments.push(FormattedSegment {
 					kind: SegmentKind::Esm,
 					text,
@@ -333,7 +316,7 @@ fn format_mdx_inner(
 			}
 			_ => {
 				// Group all consecutive Markdown / MdxFlowExpression nodes so
-				// dprint-plugin-markdown formats them together with full context.
+				// oxc_formatter_markdown formats them together with full context.
 				let group_start_idx = idx;
 				while idx < children.len()
 					&& !matches!(
@@ -406,7 +389,7 @@ fn format_yaml_frontmatter(yaml: &Yaml) -> Result<String, String> {
 	if yaml.value.trim().is_empty() {
 		return Ok("---\n---".to_string());
 	}
-	let formatted = crate::dprint::format_yaml(&yaml.value, "frontmatter.yaml")?;
+	let formatted = crate::oxc::format_yaml(&yaml.value, "frontmatter.yaml")?;
 	let body = formatted.trim_end_matches(['\r', '\n']);
 	Ok(format!("---\n{body}\n---"))
 }
@@ -426,74 +409,92 @@ fn format_toml_frontmatter(toml: &Toml) -> Result<String, String> {
 	Ok(format!("+++\n{body}\n+++"))
 }
 
-fn format_esm_with_biome(source: &str) -> Result<String, String> {
-	let source_type = JsFileSource::jsx();
-	let options = crate::biome::js_format_options(source_type)
-		.with_line_ending(biome_formatter::LineEnding::Lf);
-	let parsed = parse_js(source, source_type, JsParserOptions::default());
-	if parsed.has_errors() {
-		return Err("Parse errors in MDX ESM block".to_string());
-	}
-
-	let formatted = biome_js_formatter::format_node(options, &parsed.syntax())
-		.map_err(|e| format!("MDX ESM format error: {e:?}"))?;
-	let code = formatted
-		.print()
-		.map(|p| p.into_code())
-		.map_err(|e| format!("MDX ESM print error: {e:?}"))?;
-	Ok(code.trim_end_matches('\n').to_string())
+fn format_esm_with_oxc(source: &str) -> Result<String, String> {
+	let mut options = crate::oxc::js_format_options(false);
+	options.line_ending = OxcLineEnding::Lf;
+	crate::oxc::with_allocator(|allocator| {
+		let formatted =
+			oxc_formatter::format(allocator, source, SourceType::jsx(), options)
+				.map_err(|e| format!("Parse errors in MDX ESM block: {e}"))?;
+		let code = formatted
+			.print()
+			.map(|p| p.into_code())
+			.map_err(|e| format!("MDX ESM print error: {e}"))?;
+		Ok(code.trim_end_matches('\n').to_string())
+	})
 }
 
-fn extract_jsx_tag_expression(root: &AnyJsRoot) -> Option<JsxTagExpression> {
-	let module = root.as_js_module()?;
-	if module.items().len() != 1 {
+fn unwrap_single_jsx_expression<'a>(
+	program: &'a Program<'a>,
+) -> Option<&'a Expression<'a>> {
+	if program.body.len() != 1 {
 		return None;
 	}
-	let item = module.items().first()?;
-	let stmt = item.as_any_js_statement()?.as_js_expression_statement()?;
-	let mut expr = stmt.expression().ok()?;
-	while let Some(paren) = expr.as_js_parenthesized_expression() {
-		expr = paren.expression().ok()?;
+	let Statement::ExpressionStatement(stmt) = &program.body[0] else {
+		return None;
+	};
+	let mut expr = &stmt.expression;
+	while let Expression::ParenthesizedExpression(paren) = expr {
+		expr = &paren.expression;
 	}
 	match expr {
-		AnyJsExpression::JsxTagExpression(tag) => Some(tag),
+		Expression::JSXElement(_) | Expression::JSXFragment(_) => Some(expr),
 		_ => None,
 	}
 }
 
-fn extract_jsx_expression_child(root: &AnyJsRoot) -> Option<JsxExpressionChild> {
-	let tag_expr = extract_jsx_tag_expression(root)?;
-	let tag = tag_expr.tag().ok()?;
-	let fragment = match tag {
-		AnyJsxTag::JsxFragment(frag) => frag,
-		_ => return None,
+fn is_empty_jsx_expression_in_fragment(program: &Program<'_>) -> bool {
+	let Some(Expression::JSXFragment(frag)) =
+		unwrap_single_jsx_expression(program)
+	else {
+		return false;
 	};
-	if fragment.children().len() != 1 {
-		return None;
+	if frag.children.len() != 1 {
+		return false;
 	}
-	match fragment.children().first()? {
-		AnyJsxChild::JsxExpressionChild(child) => Some(child),
-		_ => None,
-	}
+	matches!(
+		&frag.children[0],
+		JSXChild::ExpressionContainer(container)
+			if matches!(container.expression, JSXExpression::EmptyExpression(_))
+	)
 }
 
-fn format_jsx_element_with_biome(jsx_src: &str) -> Result<String, String> {
-	let source_type = JsFileSource::jsx();
-	let options = crate::biome::js_format_options(source_type)
-		.with_line_ending(biome_formatter::LineEnding::Lf);
+fn format_jsx_element_with_oxc(jsx_src: &str) -> Result<String, String> {
+	let mut options = crate::oxc::js_format_options(false);
+	options.line_ending = OxcLineEnding::Lf;
 	let dedented = dedent_block(jsx_src);
-	let parsed = parse_js(&dedented, source_type, JsParserOptions::default());
-	if parsed.has_errors() {
-		return Err("Parse errors in MDX JSX element".to_string());
-	}
+	crate::oxc::with_allocator(|allocator| {
+		let parsed =
+			Parser::new(allocator, &dedented, SourceType::jsx()).parse();
+		if !parsed.diagnostics.is_empty() {
+			return Err("Parse errors in MDX JSX element".to_string());
+		}
+		if unwrap_single_jsx_expression(&parsed.program).is_none() {
+			return Err(
+				"Expected single JSX expression when formatting MDX JSX"
+					.to_string(),
+			);
+		}
 
-	let tag_expr = extract_jsx_tag_expression(&parsed.tree()).ok_or_else(|| {
-		"Expected single JSX expression when formatting MDX JSX".to_string()
-	})?;
-	let printed =
-		biome_js_formatter::format_sub_tree(options, tag_expr.syntax())
-			.map_err(|e| format!("MDX JSX format error: {e:?}"))?;
-	Ok(printed.into_code().trim_end_matches('\n').to_string())
+		let session = FormatSession::new(allocator, InputKind::Fragment);
+		let embedded = oxc_formatter::format_to_ir(
+			&session,
+			&dedented,
+			SourceType::jsx(),
+			options.clone(),
+			JsRoot::Program {
+				semicolons: ProgramSemicolons::LoneJsxOmitted,
+				layout: ProgramLayout::Bare,
+			},
+			JsEmbeddedIn::default(),
+		)
+		.map_err(|e| format!("MDX JSX format error: {e}"))?;
+
+		let printed = Document::new(embedded.ir, Vec::new())
+			.print(dedented.len(), options.as_print_options())
+			.map_err(|e| format!("MDX JSX print error: {e}"))?;
+		Ok(printed.into_code().trim_end_matches('\n').to_string())
+	})
 }
 
 fn format_jsx_opening_tag(
@@ -509,57 +510,71 @@ fn format_jsx_opening_tag(
 		.ok_or_else(|| "JSX opening tag missing closing `>`".to_string())?
 		.trim_end();
 	let self_closing = format!("{without_gt} />");
-	let formatted_sc = format_jsx_element_with_biome(&self_closing)?;
+	let formatted_sc = format_jsx_element_with_oxc(&self_closing)?;
 	if let Some(prefix) = formatted_sc.strip_suffix(" />") {
 		Ok(format!("{prefix}>"))
 	} else if let Some(prefix) = formatted_sc.strip_suffix("/>") {
 		Ok(format!("{prefix}>"))
 	} else {
-		Err("Unexpected Biome output when formatting JSX opening tag".to_string())
+		Err("Unexpected Oxc output when formatting JSX opening tag".to_string())
 	}
 }
 
 fn format_mdx_expression(value: &str) -> Result<String, String> {
-	let source_type = JsFileSource::jsx();
-	let options = crate::biome::js_format_options(source_type)
-		.with_line_ending(biome_formatter::LineEnding::Lf);
+	let mut options = crate::oxc::js_format_options(false);
+	options.line_ending = OxcLineEnding::Lf;
 	let wrapped = format!("<>{{{value}}}</>");
-	let parsed = parse_js(&wrapped, source_type, JsParserOptions::default());
-	if parsed.has_errors() {
-		return Err("Parse errors in MDX expression".to_string());
-	}
-
-	let expr_child =
-		extract_jsx_expression_child(&parsed.tree()).ok_or_else(|| {
-			"Expected single JSX expression child in MDX expression".to_string()
-		})?;
-
-	if expr_child.expression().is_none() {
-		let trimmed = value.trim();
-		if trimmed.is_empty() {
-			return Ok("{}".to_string());
+	crate::oxc::with_allocator(|allocator| {
+		let parsed =
+			Parser::new(allocator, &wrapped, SourceType::jsx()).parse();
+		if !parsed.diagnostics.is_empty() {
+			return Err("Parse errors in MDX expression".to_string());
 		}
-		// Preserve JSX comments cleanly without turning `// comment\n` into
-		// `{// comment}` (which would comment out the closing brace).
-		let check_trimmed = format!("<>{{{trimmed}}}</>");
-		let reparsed =
-			parse_js(&check_trimmed, source_type, JsParserOptions::default());
-		if !reparsed.has_errors() {
-			return Ok(format!("{{{trimmed}}}"));
-		}
-		return Ok(format!("{{{value}}}"));
-	}
 
-	let printed =
-		biome_js_formatter::format_sub_tree(options, expr_child.syntax())
-			.map_err(|e| format!("MDX expression format error: {e:?}"))?;
-	let code = printed.into_code().trim_end_matches('\n').to_string();
-	if !code.starts_with('{') || !code.ends_with('}') {
-		return Err(
-			"Unexpected Biome output when formatting MDX expression".to_string(),
-		);
-	}
-	Ok(code)
+		if is_empty_jsx_expression_in_fragment(&parsed.program) {
+			let trimmed = value.trim();
+			if trimmed.is_empty() {
+				return Ok("{}".to_string());
+			}
+			// Preserve JSX comments cleanly without turning `// comment\n` into
+			// `{// comment}` (which would comment out the closing brace).
+			let check_trimmed = format!("<>{{{trimmed}}}</>");
+			let reparsed =
+				Parser::new(allocator, &check_trimmed, SourceType::jsx())
+					.parse();
+			if reparsed.diagnostics.is_empty() {
+				return Ok(format!("{{{trimmed}}}"));
+			}
+			return Ok(format!("{{{value}}}"));
+		}
+
+		let session = FormatSession::new(allocator, InputKind::Fragment);
+		let embedded = oxc_formatter::format_to_ir(
+			&session,
+			value,
+			SourceType::jsx(),
+			options.clone(),
+			JsRoot::Expression(ExpressionRoot {
+				layout: ExpressionLayout::Bare,
+				tailwind_classes: false,
+				ends_at_double_brace: false,
+				ends_before_brace: false,
+				reads_as_statements: false,
+				in_parens: false,
+				host_suffix: 0,
+				closes_paren: false,
+			}),
+			JsEmbeddedIn::default(),
+		)
+		.map_err(|e| format!("MDX expression format error: {e}"))?;
+
+		let printed = Document::new(embedded.ir, Vec::new())
+			.print(value.len(), options.as_print_options())
+			.map_err(|e| format!("MDX expression print error: {e}"))?;
+		let code = printed.into_code();
+		let trimmed = code.trim_end_matches('\n');
+		Ok(format!("{{{trimmed}}}"))
+	})
 }
 
 fn is_pure_jsx(children: &[Node]) -> bool {
@@ -577,7 +592,7 @@ fn format_jsx_flow_element(
 	el: &MdxJsxFlowElement,
 ) -> Result<String, String> {
 	if is_pure_jsx(&el.children) {
-		return format_jsx_element_with_biome(raw);
+		return format_jsx_element_with_oxc(raw);
 	}
 
 	let open_end = find_jsx_opening_tag_end(raw)?;
@@ -631,12 +646,12 @@ fn format_jsx_text_element(
 	full_source: &str,
 	el_start_offset: usize,
 ) -> Result<String, String> {
-	// Only format the whole inline element via Biome when it has no children
+	// Only format the whole inline element via Oxc when it has no children
 	// (self-closing or empty pair tag). Passing non-empty inline JSX trees to
-	// Biome can expand nested tags onto their own lines, which MDX then
+	// Oxc can expand nested tags onto their own lines, which MDX then
 	// re-parses as flow tags and rejects inside a paragraph.
 	if el.children.is_empty() {
-		return format_jsx_element_with_biome(raw);
+		return format_jsx_element_with_oxc(raw);
 	}
 
 	let open_end = find_jsx_opening_tag_end(raw)?;
@@ -770,7 +785,7 @@ fn format_markdown_chunk(
 	)?;
 
 	if spans.is_empty() {
-		let formatted = crate::dprint::format_markdown(chunk, "mdx.md")?;
+		let formatted = crate::oxc::format_markdown(chunk, "mdx.md")?;
 		return Ok(formatted.trim_end_matches('\n').to_string());
 	}
 
@@ -798,7 +813,7 @@ fn format_markdown_chunk(
 	}
 	masked.push_str(&chunk[cursor..]);
 
-	let formatted_md = crate::dprint::format_markdown(&masked, "mdx.md")?;
+	let formatted_md = crate::oxc::format_markdown(&masked, "mdx.md")?;
 	let restored =
 		restore_placeholders(&formatted_md, &prefix, &placeholders, &replacements)?;
 	Ok(restored.trim_end_matches('\n').to_string())

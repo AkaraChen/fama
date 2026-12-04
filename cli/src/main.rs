@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use std::path::Path;
 
 // Use mimalloc to eliminate system malloc lock contention across Rayon worker
-// threads allocating Biome CSTs and Ruff ASTs.
+// threads allocating Oxc arenas and Ruff ASTs.
 //
 // Target exclusions:
 // - `windows-gnu` (MinGW): libmimalloc-sys (mimalloc v3) relies on MSVC

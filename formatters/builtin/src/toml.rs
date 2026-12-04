@@ -1,9 +1,46 @@
-// toml-fmt - TOML formatting module using Taplo
+// toml-fmt - TOML formatting module using oxc_formatter_toml
 
-use fama_common::{Formatter, CONFIG};
+use fama_common::{Formatter, IndentStyle, LineEnding, TrailingComma, CONFIG};
+use oxc_allocator::Allocator;
+use oxc_formatter_core::{
+	IndentStyle as OxcIndentStyle, IndentWidth, LineEnding as OxcLineEnding,
+	LineWidth,
+};
+use oxc_formatter_toml::{TomlFormatOptions, TrailingCommas};
+use std::cell::RefCell;
 use std::path::Path;
 
-/// Formatter implementation for TOML via Taplo.
+const MAX_RETAINED_ALLOCATOR_BYTES: usize = 16 * 1024 * 1024;
+
+thread_local! {
+	static TOML_ALLOCATOR: RefCell<Allocator> = RefCell::new(Allocator::new());
+}
+
+struct ResetGuard<'a>(&'a mut Allocator);
+
+impl Drop for ResetGuard<'_> {
+	fn drop(&mut self) {
+		if self.0.capacity() > MAX_RETAINED_ALLOCATOR_BYTES {
+			*self.0 = Allocator::new();
+		} else {
+			self.0.reset();
+		}
+	}
+}
+
+fn with_allocator<R>(f: impl FnOnce(&Allocator) -> R) -> R {
+	TOML_ALLOCATOR.with(|cell| {
+		if let Ok(mut guard) = cell.try_borrow_mut() {
+			let reset_guard = ResetGuard(&mut guard);
+			f(reset_guard.0)
+		} else {
+			let allocator = Allocator::new();
+			f(&allocator)
+		}
+	})
+}
+
+/// Formatter implementation for TOML via `oxc_formatter_toml`.
 pub struct TomlFormatter;
 
 impl Formatter for TomlFormatter {
@@ -20,50 +57,41 @@ impl Formatter for TomlFormatter {
 	}
 }
 
-const TAPLO_COLUMN_WIDTH: usize = CONFIG.line_width as usize;
-const TAPLO_CRLF: bool =
-	matches!(CONFIG.line_ending, fama_common::LineEnding::Crlf);
-const TAPLO_INDENT_STRING: &str = match CONFIG.indent_style {
-	fama_common::IndentStyle::Tabs => "\t",
-	fama_common::IndentStyle::Spaces => " ",
-};
+fn toml_options() -> TomlFormatOptions {
+	TomlFormatOptions {
+		indent_style: match CONFIG.indent_style {
+			IndentStyle::Tabs => OxcIndentStyle::Tab,
+			IndentStyle::Spaces => OxcIndentStyle::Space,
+		},
+		indent_width: IndentWidth::try_from(CONFIG.indent_width)
+			.unwrap_or_default(),
+		line_width: LineWidth::try_from(CONFIG.line_width).unwrap_or_default(),
+		line_ending: match CONFIG.line_ending {
+			LineEnding::Lf => OxcLineEnding::Lf,
+			LineEnding::Crlf => OxcLineEnding::Crlf,
+		},
+		trailing_commas: match CONFIG.trailing_comma {
+			TrailingComma::All => TrailingCommas::Always,
+			TrailingComma::None => TrailingCommas::Never,
+		},
+	}
+}
 
-/// Format TOML source code using Taplo formatter
+/// Format TOML source code using `oxc_formatter_toml`.
 pub fn format_toml(source: &str, _file_path: &str) -> Result<String, String> {
-	use taplo::formatter::{format_syntax, Options};
-	use taplo::parser::parse;
-
-	let parsed = parse(source);
-	if !parsed.errors.is_empty() {
-		return Err(parsed
-			.errors
-			.iter()
-			.map(|e| e.message.as_str())
-			.collect::<Vec<_>>()
-			.join("; "));
+	if source.trim().is_empty() {
+		return Ok(String::new());
 	}
 
-	let options = Options {
-		column_width: TAPLO_COLUMN_WIDTH,
-		indent_string: TAPLO_INDENT_STRING.to_owned(),
-		crlf: TAPLO_CRLF,
-		trailing_newline: true,
-		align_entries: false,
-		align_comments: true,
-		array_trailing_comma: true,
-		array_auto_expand: true,
-		array_auto_collapse: true,
-		compact_arrays: false,
-		compact_inline_tables: false,
-		indent_tables: false,
-		indent_entries: false,
-		reorder_keys: false,
-		reorder_arrays: false,
-		allowed_blank_lines: 1,
-		..Default::default()
-	};
-
-	Ok(format_syntax(parsed.into_syntax(), options))
+	let options = toml_options();
+	with_allocator(|allocator| {
+		let formatted = oxc_formatter_toml::format(allocator, source, options)
+			.map_err(|e| format!("TOML parse error: {e}"))?;
+		formatted
+			.print()
+			.map(|p| p.into_code())
+			.map_err(|e| format!("TOML print error: {e}"))
+	})
 }
 
 #[cfg(test)]
@@ -75,8 +103,8 @@ mod tests {
 		let source = "[package]\nname=\"test\"\nversion=\"1.0.0\"";
 		let result = format_toml(source, "test.toml").unwrap();
 		assert!(result.contains("[package]"));
-		assert!(result.contains("name"));
-		assert!(result.contains("version"));
+		assert!(result.contains("name = \"test\""));
+		assert!(result.contains("version = \"1.0.0\""));
 	}
 
 	#[test]
@@ -86,6 +114,8 @@ mod tests {
 		let result = format_toml(source, "Cargo.toml").unwrap();
 		assert!(result.contains("[dependencies]"));
 		assert!(result.contains("serde"));
+		let twice = format_toml(&result, "Cargo.toml").unwrap();
+		assert_eq!(result, twice);
 	}
 
 	#[test]

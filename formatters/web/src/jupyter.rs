@@ -43,9 +43,9 @@ fn format_cell(
 fn fallback_format_cell(path: &Path, code: &str) -> Result<String, String> {
 	let path_str = path.to_str().unwrap_or("");
 	match path.extension().and_then(|e| e.to_str()) {
-		Some("md" | "markdown") => crate::dprint::format_markdown(code, path_str),
+		Some("md" | "markdown") => crate::oxc::format_markdown(code, path_str),
 		Some("js" | "ts" | "jsx" | "tsx" | "json") => {
-			crate::biome::format_file(code, path)
+			crate::oxc::format_file(code, path)
 		}
 		_ => Ok(code.to_string()),
 	}

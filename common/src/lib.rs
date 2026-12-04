@@ -107,7 +107,7 @@ pub struct FormatConfig {
 	/// Quote style for strings (default: Double)
 	pub quote_style: QuoteStyle,
 
-	// === JS/TS options (Biome) ===
+	// === JS/TS options (Oxc) ===
 	/// Trailing comma style (default: All)
 	pub trailing_comma: TrailingComma,
 	/// Semicolon style (default: Always)
@@ -159,7 +159,7 @@ pub struct ExportedConfig {
 
 /// Unified interface implemented by every language formatter in fama.
 pub trait Formatter: Sync {
-	/// Human-readable formatter name (e.g. `"biome"`, `"rust"`, `"swift"`).
+	/// Human-readable formatter name (e.g. `"oxc"`, `"rust"`, `"swift"`).
 	fn name(&self) -> &'static str;
 
 	/// File extensions handled by this formatter (without leading dot, exact match as in `Path::extension`).

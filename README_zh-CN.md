@@ -102,21 +102,21 @@ Fama 使用适用于所有格式化工具的统一配置。以下是支持的完
 
 | 语言            | 格式化工具   | 核心选项 | 引号 | 尾随逗号 | 分号 | 括号间距 | 备注                             |
 | --------------- | ------------ | -------- | ---- | -------- | ---- | -------- | --------------------------------- |
-| **JavaScript**  | Biome        | ✅       | ✅   | ✅       | ✅   | ✅       | 包括 JSX                         |
-| **TypeScript**  | Biome        | ✅       | ✅   | ✅       | ✅   | ✅       | 包括 TSX                          |
-| **JSON**        | Biome        | ✅       | ❌   | ✅       | N/A  | N/A      | 尾随逗号 = All/None              |
-| **JSONC**       | Biome        | ✅       | ❌   | ❌       | N/A  | N/A      | 允许注释                          |
-| **JSON5**       | dprint-json  | ✅       | N/A  | ✅       | N/A  | N/A      | 原生 crate（`dprint-plugin-json`） |
+| **JavaScript**  | oxc_formatter | ✅       | ✅   | ✅       | ✅   | ✅       | 包括 JSX 及内置 import 排序       |
+| **TypeScript**  | oxc_formatter | ✅       | ✅   | ✅       | ✅   | ✅       | 包括 TSX 及内置 import 排序       |
+| **JSON**        | oxc_formatter_json | ✅  | ❌   | ❌       | N/A  | N/A      | 允许注释                          |
+| **JSONC**       | oxc_formatter_json | ✅  | ❌   | ✅       | N/A  | N/A      | 支持注释与尾随逗号                |
+| **JSON5**       | oxc_formatter_json | ✅  | ✅   | ✅       | N/A  | ✅       | 原生 `oxc_formatter_json`（`Json5`） |
 | **Jupyter**     | dprint-jupyter | ✅*    | N/A  | N/A      | N/A  | N/A      | `.ipynb` 代码块自动路由回 Fama 各语言格式化器 |
-| **HTML**        | Biome        | ✅       | N/A  | N/A      | N/A  | N/A      |                                   |
-| **Astro / Vue / Svelte** | markup_fmt + Biome + Malva | ✅ | ✅ | ✅ | ✅ | ✅ | 原生 `.astro`/`.vue`/`.svelte`，支持嵌入式 JS/TS/CSS/SCSS/Less/Sass 格式化 |
-| **GraphQL**     | Biome        | ✅       | N/A  | N/A      | N/A  | N/A      |                                   |
-| **CSS**         | dprint/Malva | ✅       | ✅   | ✅       | N/A  | N/A      | 包括 SCSS, LESS, Sass            |
-| **Markdown**    | dprint       | ✅*      | N/A  | N/A      | N/A  | N/A      | *仅 line_width, line_ending      |
-| **MDX**         | markdown-rs + Biome + dprint | ✅ | ✅ | ✅ | ✅ | ✅ | 原生 `.mdx`（Markdown、JSX/ESM、YAML/TOML frontmatter） |
-| **YAML**        | dprint       | ✅       | N/A  | N/A      | N/A  | N/A      |                                   |
+| **HTML**        | oxc_formatter_htmlish | ✅ | N/A | N/A     | N/A  | N/A      |                                   |
+| **Astro / Vue / Svelte** | markup_fmt + oxc_formatter_*（Sass 由 Malva 处理） | ✅ | ✅ | ✅ | ✅ | ✅ | 原生 `.astro`/`.vue`/`.svelte`，支持嵌入式 JS/TS/CSS/SCSS/Less/Sass 格式化 |
+| **GraphQL**     | oxc_formatter_graphql | ✅ | N/A | N/A     | N/A  | ✅       |                                   |
+| **CSS / SCSS / Less / Sass** | oxc_formatter_css（`.sass` 由 Malva 处理） | ✅ | ✅ | ✅ | N/A | N/A | `oxc_formatter_css` 处理 CSS/SCSS/Less；`malva` 仅保留缩进语法 `.sass` |
+| **Markdown**    | oxc_formatter_markdown | ✅ | ✅ | N/A     | N/A  | N/A      |                                   |
+| **MDX**         | markdown-rs + oxc_formatter_* | ✅ | ✅ | ✅ | ✅ | ✅ | 原生 `.mdx`（Markdown、JSX/ESM、YAML/TOML frontmatter） |
+| **YAML**        | oxc_formatter_yaml | ✅  | ✅   | ✅       | N/A  | ✅       |                                   |
 | **Dockerfile**  | dprint       | ✅       | N/A  | N/A      | N/A  | N/A      |                                   |
-| **TOML**        | Taplo        | ✅       | N/A  | N/A      | N/A  | N/A      | 使用 CONFIG.indent_width          |
+| **TOML**        | oxc_formatter_toml | ✅  | N/A  | ✅       | N/A  | N/A      |                                   |
 | **Rust**        | rustfmt      | ✅       | N/A  | N/A      | N/A  | N/A      | 使用 rustfmt 配置环境变量        |
 | **Python**      | Ruff         | ✅       | ✅   | N/A      | N/A  | N/A      |                                   |
 | **Lua**         | StyLua       | ✅       | ✅   | N/A      | N/A  | N/A      |                                   |

@@ -20,6 +20,26 @@ resolver = "2"
 [workspace.dependencies]
 # For workspace members that reference each other, use path dependencies
 
+# Oxc pure-Rust formatter crates (oxfmt_v0.81.0, MIT)
+oxc_allocator = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_ast = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_span = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_parser = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_core = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_json = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_css = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_graphql = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_htmlish = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_markdown = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_yaml = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+oxc_formatter_toml = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+
+# Unify oxc_allocator across crates.io parsers (oxc-css-parser, oxc-yaml-parser,
+# oxc-htmlish-parser, oxc-graphql-parser, oxc-markdown-parser) and git-pinned oxc_formatter_*
+[patch.crates-io]
+oxc_allocator = { git = "https://github.com/oxc-project/oxc", rev = "0601085d91bc88dc2427cac98de5947d074a9ca7" }
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"

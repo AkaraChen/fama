@@ -2,13 +2,14 @@
 //! Nunjucks, Mustache, Handlebars, Vento) via `markup_fmt`, with embedded
 //! script/style/data formatting delegated to Fama's native web formatters.
 
-use biome_js_syntax::JsFileSource;
 use fama_common::{Formatter, IndentStyle, LineEnding, QuoteStyle, CONFIG};
 use markup_fmt::config::{
 	FormatOptions, LanguageOptions, LayoutOptions, LineBreak, Quotes,
 	ScriptFormatter,
 };
 use markup_fmt::{format_text, Hints, Language};
+use oxc_formatter_css::CssVariant;
+use oxc_span::SourceType;
 use std::borrow::Cow;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -92,70 +93,61 @@ fn format_embedded_code<'a>(
 
 	let ext = hints.ext.to_ascii_lowercase();
 	let formatted = match ext.as_str() {
-		"js" | "mjs" | "cjs" | "javascript" => crate::biome::format_embedded_js(
+		"js" | "mjs" | "cjs" | "javascript" => crate::oxc::format_embedded_js(
 			code,
-			file_path,
-			JsFileSource::js_module(),
+			SourceType::mjs(),
 			hints.print_width,
 			hints.attr,
 		),
-		"ts" | "mts" | "cts" | "typescript" => crate::biome::format_embedded_js(
+		"ts" | "mts" | "cts" | "typescript" => crate::oxc::format_embedded_js(
 			code,
-			file_path,
-			JsFileSource::ts(),
+			SourceType::ts(),
 			hints.print_width,
 			hints.attr,
 		),
-		"jsx" | "mjsx" | "cjsx" => crate::biome::format_embedded_js(
+		"jsx" | "mjsx" | "cjsx" => crate::oxc::format_embedded_js(
 			code,
-			file_path,
-			JsFileSource::jsx(),
+			SourceType::jsx(),
 			hints.print_width,
 			hints.attr,
 		),
-		"tsx" | "mtsx" | "ctsx" => crate::biome::format_embedded_js(
+		"tsx" | "mtsx" | "ctsx" => crate::oxc::format_embedded_js(
 			code,
-			file_path,
-			JsFileSource::tsx(),
+			SourceType::tsx(),
 			hints.print_width,
 			hints.attr,
 		),
-		"json" => crate::biome::format_embedded_json(
+		"json" => crate::oxc::format_embedded_json(
 			code,
 			false,
 			hints.print_width,
 		),
-		"jsonc" => crate::biome::format_embedded_json(
+		"jsonc" => crate::oxc::format_embedded_json(
 			code,
 			true,
 			hints.print_width,
 		),
 		"json5" => crate::json5::format_json5(code, Path::new("embedded.json5")),
-		"css" | "pcss" | "postcss" => crate::dprint::format_embedded_style(
+		"css" | "pcss" | "postcss" => crate::oxc::format_embedded_style(
 			code,
-			malva::Syntax::Css,
+			CssVariant::Css,
 			hints.print_width,
 			hints.attr,
 		),
-		"scss" => crate::dprint::format_embedded_style(
+		"scss" => crate::oxc::format_embedded_style(
 			code,
-			malva::Syntax::Scss,
+			CssVariant::Scss,
 			hints.print_width,
 			hints.attr,
 		),
-		"less" => crate::dprint::format_embedded_style(
+		"less" => crate::oxc::format_embedded_style(
 			code,
-			malva::Syntax::Less,
+			CssVariant::Less,
 			hints.print_width,
 			hints.attr,
 		),
-		"sass" => crate::dprint::format_embedded_style(
-			code,
-			malva::Syntax::Sass,
-			hints.print_width,
-			hints.attr,
-		),
-		"graphql" | "gql" => crate::biome::format_graphql(code, file_path),
+		"sass" => crate::sass::format_embedded_sass(code, hints.print_width),
+		"graphql" | "gql" => crate::oxc::format_graphql(code, file_path),
 		// Unknown embedded `lang` (e.g. stylus, coffee, jinja expr/stmt):
 		// leave unmodified rather than failing the whole file.
 		_ => return Ok(Cow::Borrowed(code)),
@@ -256,7 +248,7 @@ console.log('count',count)
 "#;
 
 		let out = assert_idempotent("Page.astro", input);
-		// Frontmatter formatted with Biome + CONFIG (tabs, double quotes, semicolons, sorted imports)
+		// Frontmatter formatted with Oxc + CONFIG (tabs, double quotes, semicolons, sorted imports)
 		let astro_import = out.find("from \"astro:content\";").expect(&out);
 		let rel_import = out.find("from \"../components/Card.astro\";").expect(&out);
 		assert!(astro_import < rel_import, "imports should be sorted:\n{out}");
@@ -280,6 +272,43 @@ console.log('count',count)
 		// Embedded CSS & SCSS formatted with tabs
 		assert!(out.contains("\tdisplay: flex;"), "{out}");
 		assert!(out.contains("\t\tfont-weight: bold;"), "{out}");
+	}
+
+	#[test]
+	fn test_format_astro_frontmatter_top_level_return() {
+		let input = r#"---
+import { getSession } from '../lib/auth'
+
+const session = await getSession(Astro.request)
+if (!session) {
+  return Astro.redirect('/login')
+}
+if (session.expired) return new Response(null, { status: 401 })
+
+const { user } = session
+---
+<main>
+  <h1>Welcome, {user.name}</h1>
+</main>
+"#;
+		let out = assert_idempotent("Guard.astro", input);
+		assert!(
+			out.contains("return Astro.redirect(\"/login\");"),
+			"top-level return inside block:\n{out}"
+		);
+		assert!(
+			out.contains("return new Response(null, { status: 401 });"),
+			"top-level return statement:\n{out}"
+		);
+		assert!(out.contains("<h1>Welcome, {user.name}</h1>"), "{out}");
+
+		// Bare top-level return directly in frontmatter
+		let bare = "---\nreturn Astro.redirect('/home')\n---\n<div>unreachable</div>\n";
+		let out_bare = assert_idempotent("Redirect.astro", bare);
+		assert!(
+			out_bare.contains("return Astro.redirect(\"/home\");"),
+			"bare top-level return:\n{out_bare}"
+		);
 	}
 
 	#[test]

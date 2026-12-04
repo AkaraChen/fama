@@ -34,8 +34,8 @@ The project is a Cargo workspace with 14 crates:
 - `cli/` - Main CLI application with file discovery, formatter `Registry` (with fail-closed Linguist content-based extension disambiguation), routing, and `--export` / `--precompile`
 - `common/` - Shared types: `Formatter` trait (including `linguist_languages` & `needs_content_check`), `format_embedded` host callback, `ExportedConfig`, `FormatConfig`, indentation/quote styles, and `.editorconfig` renderer
 - `formatters/` - Language-specific formatter implementations:
-  - `builtin/` (`fama-builtin`) - Native pure-Rust formatters (1 module each): TOML (Taplo), Python (Ruff), Lua (StyLua), Dockerfile, XML (`quick-xml`), SQL (`sqruff`), PHP (Mago), CMake (`cmakefmt-rust`), Nix (Alejandra), WGSL (`wgsl-formatter`), Typst (`typstyle-core`), KDL (`kdl`), GDScript (`gdck-format`), LaTeX/BibTeX (`tex-fmt`)
-  - `web/` (`fama-web`) - Web, style, markup, data, and document-container formatters: Biome (JS/TS/JSX/TSX/JSON/JSONC/HTML/GraphQL), dprint/Malva (Markdown/YAML/CSS/SCSS/Less/Sass), native MDX (`.mdx` via `markdown-rs` + Biome + `dprint-plugin-markdown`), `dprint-plugin-json` (JSON5), `dprint-plugin-jupyter` (`.ipynb` via `format_embedded`), and `markup_fmt` (Astro/Vue/Svelte/Jinja2/Twig/Nunjucks/Mustache/Handlebars/Vento with embedded Biome/Malva formatting)
+  - `builtin/` (`fama-builtin`) - Native pure-Rust formatters (1 module each): TOML (`oxc_formatter_toml`), Python (Ruff), Lua (StyLua), Dockerfile, XML (`quick-xml`), SQL (`sqruff`), PHP (Mago), CMake (`cmakefmt-rust`), Nix (Alejandra), WGSL (`wgsl-formatter`), Typst (`typstyle-core`), KDL (`kdl`), GDScript (`gdck-format`), LaTeX/BibTeX (`tex-fmt`)
+  - `web/` (`fama-web`) - Web, style, markup, data, and document-container formatters: `oxc_formatter_*` (JS/TS/JSX/TSX with built-in import sorting, JSON/JSONC/JSON5, CSS/SCSS/Less, GraphQL, HTML, Markdown, YAML, with thread-local `oxc_allocator::Allocator` reuse), `malva` (indented `.sass` and `<style lang="sass">` only), native MDX (`.mdx` via `markdown-rs` + `oxc_formatter_*`), `dprint-plugin-jupyter` (`.ipynb` via `format_embedded`), and `markup_fmt` (Astro/Vue/Svelte/Jinja2/Twig/Nunjucks/Mustache/Handlebars/Vento with embedded `oxc_formatter_*` / `malva` formatting)
   - `process/` (`fama-process`) - External CLI ("process mode") wrappers sharing `process.rs`: batched wrappers (`rustfmt`, `scalafmt`, `air`, `mix format`) and single-file wrappers (`forge` Solidity, `gleam`, `prisma-fmt`, `just`, `cairo-format`, `movefmt`, `nufmt`, `fish_indent`, `meson format`, `crystal tool format`, `qmlformat`, `mojo format`, `bicep format`, `v fmt`)
   - `dprint-wasm/` (`fama-dprint-wasm`) - Compatibility runtime for dprint Schema v4 WASM plugins on `wasmtime` (`fama-wasm`), hosting `dprint-plugin-csharpier` (C#), `dprint-plugin-roslyn` (VB.NET), and `dprint-plugin-zig` (Zig / `.zon`)
   - `topiary/` (`fama-topiary`) - Declarative Tree-sitter formatters powered by `topiary-core` (Nickel, OpenSCAD; see `formatters/topiary/README.md`)
@@ -116,9 +116,10 @@ Choose the crate matching the formatter's dependency model:
 
 ## Key Dependencies
 
-- **Biome**: Git-pinned for HTML support (specific commit)
+- **Oxc (`oxc_formatter_*`)**: Git-pinned to `oxfmt_v0.81.0` (`0601085d91bc88dc2427cac98de5947d074a9ca7`, MIT) for JS/TS/JSX/TSX, JSON/JSONC/JSON5, CSS/SCSS/Less, GraphQL, HTML, Markdown, YAML, and TOML
 - **Ruff**: Git-pinned formatters from Astral's ruff repo
-- **dprint + Malva**: Published crates for data/style formats
+- **Malva**: Retained solely for indented `.sass` syntax (`oxc_formatter_css` handles CSS/SCSS/Less)
+- **dprint**: `dprint-plugin-dockerfile` (Dockerfile) and `dprint-plugin-jupyter` (Jupyter `.ipynb`)
 - **swift-format**: Apple's formatter compiled to wasm32-unknown-wasip1 (SwiftWasm 6.3 SDK) and hosted on wasmtime, like clang-format and dart_style
 - **mvdan/sh**: Go library for shell formatting via FFI
 - **stylua**: Lua formatter

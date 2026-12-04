@@ -16,7 +16,9 @@ dprint-core-dockerfile = { package = "dprint-core", version = "0.65" }
 dprint-plugin-dockerfile = { git = "https://github.com/dprint/dprint-plugin-dockerfile.git", rev = "c20fd3ee7851e1c0263c0b04322303ac24373e52" }
 
 # TOML
-taplo = "0.14"
+oxc_allocator = { workspace = true }
+oxc_formatter_core = { workspace = true }
+oxc_formatter_toml = { workspace = true }
 
 # Python
 ruff_python_formatter = { git = "https://github.com/astral-sh/ruff.git", rev = "8d4d782e16b126d89a2a6d43bdcaa5450d67b804" }

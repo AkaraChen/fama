@@ -102,21 +102,21 @@ Fama uses a unified configuration that applies across all formatters. Below is t
 
 | Language        | Formatter    | Core Options | Quote | Trailing Comma | Semicolons | Bracket Spacing | Notes                             |
 | --------------- | ------------ | ------------ | ----- | -------------- | ---------- | --------------- | --------------------------------- |
-| **JavaScript**  | Biome        | ✅           | ✅    | ✅             | ✅         | ✅              | Includes JSX                      |
-| **TypeScript**  | Biome        | ✅           | ✅    | ✅             | ✅         | ✅              | Includes TSX                      |
-| **JSON**        | Biome        | ✅           | ❌    | ✅             | N/A        | N/A             | Trailing comma = All/None         |
-| **JSONC**       | Biome        | ✅           | ❌    | ❌             | N/A        | N/A             | Comments allowed                  |
-| **JSON5**       | dprint-json  | ✅           | N/A   | ✅             | N/A        | N/A             | Native crate (`dprint-plugin-json`) |
+| **JavaScript**  | oxc_formatter | ✅           | ✅    | ✅             | ✅         | ✅              | Includes JSX + built-in import sorting |
+| **TypeScript**  | oxc_formatter | ✅           | ✅    | ✅             | ✅         | ✅              | Includes TSX + built-in import sorting |
+| **JSON**        | oxc_formatter_json | ✅      | ❌    | ❌             | N/A        | N/A             | Comments allowed                  |
+| **JSONC**       | oxc_formatter_json | ✅      | ❌    | ✅             | N/A        | N/A             | Comments & trailing commas        |
+| **JSON5**       | oxc_formatter_json | ✅      | ✅    | ✅             | N/A        | ✅              | Native `oxc_formatter_json` (`Json5`) |
 | **Jupyter**     | dprint-jupyter | ✅*        | N/A   | N/A            | N/A        | N/A             | `.ipynb` cells routed through Fama formatters |
-| **HTML**        | Biome        | ✅           | N/A   | N/A            | N/A        | N/A             |                                   |
-| **Astro / Vue / Svelte** | markup_fmt + Biome + Malva | ✅ | ✅ | ✅ | ✅ | ✅ | Native `.astro`/`.vue`/`.svelte` with embedded JS/TS/CSS/SCSS/Less/Sass formatting |
-| **GraphQL**     | Biome        | ✅           | N/A   | N/A            | N/A        | N/A             |                                   |
-| **CSS**         | dprint/Malva | ✅           | ✅    | ✅             | N/A        | N/A             | Includes SCSS, LESS, Sass         |
-| **Markdown**    | dprint       | ✅*          | N/A   | N/A            | N/A        | N/A             | *line_width, line_ending only     |
-| **MDX**         | markdown-rs + Biome + dprint | ✅ | ✅ | ✅             | ✅         | ✅              | Native `.mdx` (Markdown, JSX/ESM, YAML/TOML frontmatter) |
-| **YAML**        | dprint       | ✅           | N/A   | N/A            | N/A        | N/A             |                                   |
+| **HTML**        | oxc_formatter_htmlish | ✅   | N/A   | N/A            | N/A        | N/A             |                                   |
+| **Astro / Vue / Svelte** | markup_fmt + oxc_formatter_* (+ Malva for Sass) | ✅ | ✅ | ✅ | ✅ | ✅ | Native `.astro`/`.vue`/`.svelte` with embedded JS/TS/CSS/SCSS/Less/Sass formatting |
+| **GraphQL**     | oxc_formatter_graphql | ✅   | N/A   | N/A            | N/A        | ✅              |                                   |
+| **CSS / SCSS / Less / Sass** | oxc_formatter_css (+ Malva for `.sass`) | ✅ | ✅ | ✅ | N/A | N/A | `oxc_formatter_css` for CSS/SCSS/Less; `malva` for indented `.sass` |
+| **Markdown**    | oxc_formatter_markdown | ✅  | ✅    | N/A            | N/A        | N/A             |                                   |
+| **MDX**         | markdown-rs + oxc_formatter_* | ✅ | ✅ | ✅ | ✅ | ✅ | Native `.mdx` (Markdown, JSX/ESM, YAML/TOML frontmatter) |
+| **YAML**        | oxc_formatter_yaml | ✅      | ✅    | ✅             | N/A        | ✅              |                                   |
 | **Dockerfile**  | dprint       | ✅           | N/A   | N/A            | N/A        | N/A             |                                   |
-| **TOML**        | Taplo        | ✅           | N/A   | N/A            | N/A        | N/A             | Uses CONFIG.indent_width          |
+| **TOML**        | oxc_formatter_toml | ✅      | N/A   | ✅             | N/A        | N/A             |                                   |
 | **Rust**        | rustfmt      | ✅           | N/A   | N/A            | N/A        | N/A             | Uses rustfmt config env vars      |
 | **Python**      | Ruff         | ✅           | ✅    | N/A            | N/A        | N/A             |                                   |
 | **Lua**         | StyLua       | ✅           | ✅    | N/A            | N/A        | N/A             |                                   |

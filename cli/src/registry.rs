@@ -282,19 +282,6 @@ mod tests {
 			"test.htm",
 			"query.graphql",
 			"query.gql",
-		] {
-			assert_eq!(resolve_name(path), Some("biome"), "{path}");
-		}
-
-		for path in [
-			"test.astro",
-			"test.vue",
-			"test.svelte",
-		] {
-			assert_eq!(resolve_name(path), Some("markup"), "{path}");
-		}
-
-		for path in [
 			"test.yaml",
 			"test.yml",
 			"test.md",
@@ -302,9 +289,18 @@ mod tests {
 			"test.css",
 			"test.scss",
 			"test.less",
-			"test.sass",
 		] {
-			assert_eq!(resolve_name(path), Some("dprint"), "{path}");
+			assert_eq!(resolve_name(path), Some("oxc"), "{path}");
+		}
+
+		assert_eq!(resolve_name("test.sass"), Some("sass"));
+
+		for path in [
+			"test.astro",
+			"test.vue",
+			"test.svelte",
+		] {
+			assert_eq!(resolve_name(path), Some("markup"), "{path}");
 		}
 
 		assert_eq!(resolve_name("test.mdx"), Some("mdx"));
