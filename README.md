@@ -134,7 +134,7 @@ Fama uses a unified configuration that applies across all formatters. Below is t
 | **CMake**       | cmakefmt     | ❌           | N/A   | N/A            | N/A        | N/A             | cmakefmt defaults                 |
 | **R**           | Air          | ✅*          | N/A   | N/A            | N/A        | N/A             | *indent, line-width, line-ending via generated `air.toml`; host `air` binary |
 | **Elixir**      | mix format   | ✅*          | N/A   | N/A            | N/A        | N/A             | *line_length via generated `.formatter.exs`; requires Elixir on PATH |
-| **Dart**        | dart_style   | ✅*          | N/A   | N/A            | N/A        | N/A             | *line_width, line_ending only; via WASM (dart2wasm + wasmtime) |
+| **Dart**        | dart_style   | ✅*          | N/A   | N/A            | N/A        | N/A             | *line_width, line_ending only; native AOT static lib (`medz/dartc`, multi-core batch) on Linux/macOS ARM64, WASM fallback (`dart2wasm` + `wasmtime`) on Windows |
 | **C/C++**       | clang-format | ✅           | N/A   | N/A            | N/A        | N/A             | Via WASM                          |
 | **C#**          | CSharpier    | ✅*          | N/A   | N/A            | N/A        | N/A             | Via dprint WASM (`dprint-plugin-csharpier`) |
 | **VB.NET**      | Roslyn       | ✅*          | N/A   | N/A            | N/A        | N/A             | Via dprint WASM (`dprint-plugin-roslyn`) |
@@ -184,7 +184,7 @@ Some formatters use hardcoded styles that cannot be configured:
 - **CMake**: Uses cmakefmt defaults (lowercased commands, capitalized spec keywords)
 - **Scala**: scalafmt has no tab mode — Scala is indented with 4 spaces even though fama's default is tabs; `maxColumn` and indent follow fama's config
 - **Kotlin**: Uses ktfmt in kotlinlang style; the optional `ktfmt-worker` native image speeds up large runs (see `ktfmt-worker/README.md`)
-- **Dart**: Uses dart_style with fama's `line_width` and `line_ending` settings; runs in-process as a WASM module
+- **Dart**: Uses `dart_style` with fama's `line_width` and `line_ending` settings; links a native `medz/dartc` AOT static library with multi-core `Isolate.run` batching on Linux (`x64`/`arm64` GNU) and macOS (`arm64`), falling back to an in-process `dart2wasm` WASM module on Windows and other targets
 - **Swift**: Uses Apple's swift-format (603.0.0, unpatched) with fama's `indent_style`/`indent_width`/`line_width` via a generated config JSON; `line_ending` is applied host-side because swift-format has no line-ending knob; runs in-process as a WASM module
 - **Zig**: Uses Zig's built-in formatter with default style
 - **Ruby**: Uses embedded `rubyfmt` with fixed style

@@ -1,67 +1,81 @@
 # fama-dart
 
-Dart formatting for fama using **real dart_style** compiled to WebAssembly.
+Dart formatting for fama using **real `dart_style`**, with two platform-selected
+in-process backends — no sidecar process, no temp files, and no Dart SDK needed
+at build or runtime.
 
-The WASM binary is [wasm-fmt/dart_fmt](https://github.com/wasm-fmt/dart_fmt)
-(dart_style plus a tiny JS binding) compiled with **dart2wasm**. fama hosts it
-in-process with **wasmtime** (Cranelift JIT) - no sidecar process, no temp
-files, no Dart SDK needed at runtime.
+## Backends
 
-## Architecture
+| Target platforms | Backend | Parallelism | `.wasmu` sidecar |
+| --- | --- | --- | --- |
+| `linux-x64` (GNU), `linux-arm64` (GNU), `macos-arm64` | Native `medz/dartc` AOT static library (`libdartfmt.a`) | Single-file FFI + multi-core `Isolate.run` batched FFI (`supports_batch() == true`, `batch_is_parallel() == true`) | None (`precompile()` returns `None`) |
+| Windows (`x86_64-pc-windows-gnu`) & other targets (e.g. `musl`, `x86_64-apple-darwin`) | `dart2wasm` + `wasmtime` (`wasm/dart_fmt.wasm.zst`) | Per-thread `wasmtime::Store` reuse across Rayon workers | `dart_fmt-<sha256-prefix>.wasmu` |
+
+## Native `medz/dartc` Architecture (Unix)
+
+The Dart wrapper in `native-src/` pins `dart_style: ^3.1.0` and `dartc: ^0.6.0`
+and exports two C-ABI functions via `@Export`:
+
+- `fama_dart_format(src_ptr, src_len, page_width, use_crlf, out_ptr, out_len) -> i64`
+  Formats a single UTF-8 Dart buffer directly on the calling isolate with zero
+  isolate spawn overhead. Returns `0` on success (formatted UTF-8 in a
+  `malloc`'d buffer) or `1` on error (error message in a `malloc`'d buffer),
+  freed by Rust via `libc::free`.
+- `fama_dart_format_batch(src_ptrs, src_lens, count, page_width, use_crlf, out_ptrs, out_lens, out_statuses) -> i64`
+  Formats a batch in parallel across up to `Platform.numberOfProcessors` OS
+  threads via `Isolate.run`, using greedy LPT (longest processing time first)
+  work distribution by byte length and strict per-slot error isolation (with a
+  zero-allocation fast path for unchanged files). Because `dartc`'s `@Export`
+  `_leave()` drains the Dart event loop before unlocking and returning to C,
+  all worker isolates complete cleanly before Rust reads the output arrays, and
+  each worker isolate releases its entire heap on exit.
+
+Vendored zstd-compressed static archives live in `native/`:
+
+- `native/libdartfmt-linux_x64.a.zst`
+- `native/libdartfmt-linux_arm64.a.zst`
+- `native/libdartfmt-macos_arm64.a.zst`
+
+At `cargo build` time, `build.rs` decompresses only the archive matching the
+target triple into `$OUT_DIR/libdartfmt.a` using `ruzstd` and emits the
+required static and system link flags (`m`, `pthread`, `dl` on Linux; `System`
+on macOS). On native targets, `wasmtime`, `fama-wasm`, `fancy-regex`, and
+`wasm/dart_fmt.wasm.zst` are completely compiled out.
+
+### Rebuilding the native static libraries
+
+Only needed when upgrading `dart_style` or `dartc`. Requires **Dart SDK >= 3.14**
+and `zstd`; `dartc` cross-compiles all three targets from a single host:
+
+```bash
+cd formatters/dart
+./build-native.sh
+```
+
+## WASM Fallback Architecture (Windows & other targets)
+
+On platforms not yet supported by `medz/dartc`, `fama-dart` falls back to
+[wasm-fmt/dart_fmt](https://github.com/wasm-fmt/dart_fmt) compiled with
+**dart2wasm** and hosted in-process on **wasmtime** (Cranelift JIT).
 
 The module is built with js-string builtins and the dart2wasm js-interop
 runtime, which normally requires a JavaScript engine to host. Without one,
-this crate supplies three pieces:
+`src/wasm.rs`, `src/jsval.rs`, and `src/shims.rs` supply three pieces:
 
 | Import surface | What it is | How it's hosted |
 | --- | --- | --- |
-| ~4200 `(import "" "<content>" (global (ref extern)))` | Constant strings, one global per literal (import name = string content) | Created per instantiation in `lib.rs` as `ExternRef` globals |
+| ~4200 `(import "" "<content>" (global (ref extern)))` | Constant strings, one global per literal (import name = string content) | Created per instantiation in `wasm.rs` as `ExternRef` globals |
 | `wasm:js-string::*` (9 functions) | The WebAssembly js-string builtins | Implemented natively over UTF-16 strings in `shims.rs` |
 | `dart2wasm::*` (single-letter names) | dart2wasm's js-interop runtime helpers (property access, closures wrapped for JS, RegExp, string ops not in js-string builtins) | Implemented over a small `JsVal` Rust model (strings, objects, arrays, functions, regexes) in `shims.rs` |
 
-Flow per format call:
+### Rebuilding the WASM module
 
-1. On instantiation, the module's `main` registers the Dart `format` closure
-   via the `globalThis.format` helper; the host captures the closure's
-   trampoline funcref in a per-thread registry.
-2. `format_file` builds options JSON (`pageWidth` from fama's `line_width`,
-   `lineEnding` from `line_ending`), allocates three JS strings
-   (source, filename, options) as `externref`s, and invokes the trampoline
-   funcref with `(closure, argc=3, source, filename, options)`.
-3. The Dart side returns a `{success, code, error}` JS object; the host reads
-   the fields back out of its `JsVal` model.
-
-Strings are stored as UTF-16 code units because every JS string operation -
-and therefore every `String` operation dart_style performs - is indexed in
-UTF-16 code units. Objects mutated across calls (the result object, RegExp
-`lastIndex`) mutate the `ExternRef` payload in place, matching JS object
-identity semantics.
-
-Performance follows the clang-format crate's patterns: one engine+compile per
-process (with the compiled module cached/deserialized from a
-sha256-named `.wasmu` artifact when available) and one reusable instance per
-rayon worker thread.
-
-Helper functions dart_style never reaches (typed-data DataView accessors,
-promises, Math interop) trap loudly on call, so surprises surface as
-formatting errors instead of silent corruption.
-
-## Rebuilding the WASM module
-
-The module only needs rebuilding when dart_style (or the wasm-fmt/dart_fmt
-binding) is updated. Requires **Dart SDK >= 3.14**: dart2wasm started
-emitting standard `try_table` exception handling there; older SDKs emit
-legacy-exceptions bytecode that wasmtime refuses to compile.
+Requires **Dart SDK >= 3.14** (standard `try_table` exception handling):
 
 ```bash
 cd formatters/dart
 ./build-wasm.sh
 ```
 
-The script clones wasm-fmt/dart_fmt, runs
-`dart pub get && dart compile wasm ./lib/binding.dart -o wasm/dart_fmt.wasm`,
-and compresses it with `zstd -19` into `wasm/dart_fmt.wasm.zst`.
-
-To ship a precompiled artifact for faster startup, release CI runs
-`cargo run --bin dart-precompile -- <dir>`, producing
-`dart_fmt-<sha256-prefix>.wasmu` next to the fama binary.
+Release CI on Windows runs `fama --precompile <dir>`, producing
+`dart_fmt-<sha256-prefix>.wasmu` next to `fama.exe`.

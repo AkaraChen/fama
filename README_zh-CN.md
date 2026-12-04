@@ -134,7 +134,7 @@ Fama 使用适用于所有格式化工具的统一配置。以下是支持的完
 | **CMake**       | cmakefmt     | ❌       | N/A  | N/A      | N/A  | N/A      | cmakefmt 默认风格                 |
 | **R**           | Air          | ✅*     | N/A  | N/A      | N/A  | N/A      | *缩进、行宽、换行经由生成的 `air.toml`；需要宿主 `air` 二进制 |
 | **Elixir**      | mix format   | ✅*     | N/A  | N/A      | N/A  | N/A      | *line_length 经由生成的 `.formatter.exs`；需要 PATH 中的 Elixir |
-| **Dart**        | dart_style   | ✅*     | N/A  | N/A      | N/A  | N/A      | *仅 line_width, line_ending；通过 WASM（dart2wasm + wasmtime） |
+| **Dart**        | dart_style   | ✅*     | N/A  | N/A      | N/A  | N/A      | *仅 line_width, line_ending；Linux/macOS ARM64 使用原生 `medz/dartc` AOT 静态库（多核批处理），Windows 等平台回退至 WASM（`dart2wasm` + `wasmtime`） |
 | **C/C++**       | clang-format | ✅       | N/A  | N/A      | N/A  | N/A      | 通过 WASM                         |
 | **C#**          | CSharpier    | ✅*      | N/A  | N/A      | N/A  | N/A      | 通过 dprint WASM（`dprint-plugin-csharpier`） |
 | **VB.NET**      | Roslyn       | ✅*      | N/A  | N/A      | N/A  | N/A      | 通过 dprint WASM（`dprint-plugin-roslyn`） |
@@ -184,6 +184,7 @@ Fama 使用适用于所有格式化工具的统一配置。以下是支持的完
 - **CMake**: 使用 cmakefmt 默认风格（命令小写、规范关键字大写）
 - **Scala**: scalafmt 无 tab 模式——Scala 固定用 4 空格缩进（即使 fama 默认是 tab）；maxColumn 与缩进宽度跟随 fama 配置
 - **Kotlin**: 使用 kotlinlang 风格的 ktfmt；可选的 `ktfmt-worker` native image 可大幅加速大型仓库（见 `ktfmt-worker/README.md`）
+- **Dart**: 使用 `dart_style` 并应用 fama 的 `line_width` 与 `line_ending` 设置；Linux（`x64`/`arm64` GNU）与 macOS（`arm64`）链接原生 `medz/dartc` AOT 静态库（支持多核 `Isolate.run` 批处理），Windows 等其他平台回退至进程内 `dart2wasm` WASM 模块
 - **Swift**: 使用 Apple 官方 swift-format（603.0.0，零补丁），缩进与行宽经生成的配置 JSON 传入；swift-format 无行尾开关，`line_ending` 由宿主侧处理；以 WASM 模块在进程内运行
 - **Zig**: 使用 Zig 内置格式化工具的默认风格
 - **Ruby**: 使用嵌入的 `rubyfmt` 固定风格
