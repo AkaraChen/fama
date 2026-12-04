@@ -9,11 +9,17 @@ crate-type = [ "staticlib", "rlib" ]
 
 [dependencies]
 fama-common = { path = "../../common" }
+
+[target.'cfg(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+libc = "0.2"
+
+[target.'cfg(not(any(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")), all(target_os = "macos", target_arch = "aarch64"))))'.dependencies]
 fama-wasm = { path = "../wasm-runtime" }
 wasmtime = "51.0.0"
 fancy-regex = "0.14"
 
 [build-dependencies]
+ruzstd = "0.7"
 sha2 = "0.10"
 
 [dev-dependencies]

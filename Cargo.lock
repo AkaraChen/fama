@@ -2281,7 +2281,9 @@ dependencies = [
  "fama-common",
  "fama-wasm",
  "fancy-regex 0.14.0",
+ "libc",
  "rayon",
+ "ruzstd",
  "sha2",
  "wasmtime",
 ]

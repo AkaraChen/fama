@@ -1,0 +1,11 @@
+name: fama_dart_native
+description: Native AOT static library wrapper around dart_style compiled with medz/dartc for fama.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  dart_style: ^3.1.0
+  dartc: ^0.6.0

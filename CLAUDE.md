@@ -41,7 +41,7 @@ The project is a Cargo workspace with 14 crates:
   - `topiary/` (`fama-topiary`) - Declarative Tree-sitter formatters powered by `topiary-core` (Nickel, OpenSCAD; see `formatters/topiary/README.md`)
   - `wasm-runtime/` (`fama-wasm`) - Shared wasmtime engine configuration, zstd decompression (`ruzstd`), `.wasmu` artifact caching, and precompilation helpers
   - `clang/` - C/C++/Objective-C/Java/Protobuf/CUDA/HLSL/Metal/GLSL/SystemVerilog/Verilog (via zstd-compressed clang-format WASM)
-  - `dart/` - Dart via dart_style compiled to WASM (zstd-compressed dart2wasm output hosted in-process on wasmtime)
+  - `dart/` - Dart via `dart_style`: native `medz/dartc` AOT static library (`native/libdartfmt-<target>.a.zst`) with multi-core `Isolate.run` batched FFI (`supports_batch() == true`, `batch_is_parallel() == true`) on `linux-x64` (GNU), `linux-arm64` (GNU), and `macos-arm64`; `dart2wasm` + `wasmtime` WASM fallback on Windows and other targets
   - `swift/` - Swift via swift-format compiled to WASM (SwiftWasm wasip1 build of swift-format 603.0.0 plus a C-ABI shim, hosted in-process on wasmtime with a hand-rolled WASI p1 host; see formatters/swift/README.md)
   - `goffi/` - Shell (`mvdan/sh`), Go (`go/format`), HCL/Terraform (`hclwrite`), Starlark/Bazel (`buildifier`), CUE (`cue/format`), Jsonnet (`go-jsonnet`), and Rego (`opa/v1/format`) via Go FFI
   - `ruby/` - Ruby (via `rubyfmt` submodule)
