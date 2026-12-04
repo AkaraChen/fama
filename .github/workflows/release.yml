@@ -40,6 +40,14 @@ jobs:
               with:
                   targets: ${{ matrix.target }}
 
+            - name: Configure short CARGO_HOME & long paths (Windows)
+              if: runner.os == 'Windows'
+              shell: pwsh
+              run: |
+                  git config --global core.longpaths true
+                  echo "CARGO_HOME=C:\c" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+                  echo "C:\c\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
             - name: Setup Go
               uses: actions/setup-go@v5
               with:
@@ -49,7 +57,7 @@ jobs:
               if: matrix.cross
               run: |
                   sudo apt-get update
-                  sudo apt-get install -y gcc-aarch64-linux-gnu
+                  sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
 
             - name: Build (Unix)
               if: runner.os != 'Windows'
@@ -57,6 +65,9 @@ jobs:
               run: |
                   if [[ "${{ matrix.cross }}" == "true" ]]; then
                     export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+                    export CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+                    export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+                    export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
                   fi
                   cargo build --release --target ${{ matrix.target }}
 

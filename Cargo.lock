@@ -1365,7 +1365,7 @@ dependencies = [
 
 [[package]]
 name = "fama"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap 4.6.10",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "fama-builtin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ahash",
  "alejandra",
@@ -1425,7 +1425,7 @@ dependencies = [
 
 [[package]]
 name = "fama-clang"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "fama-wasm",
@@ -1436,11 +1436,11 @@ dependencies = [
 
 [[package]]
 name = "fama-common"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "fama-dart"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "fama-wasm",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "fama-dprint-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-builtin",
  "fama-clang",
@@ -1471,7 +1471,7 @@ dependencies = [
 
 [[package]]
 name = "fama-kotlin-worker"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "tempfile",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "fama-process"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "tempfile",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "fama-swift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "fama-wasm",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "fama-topiary"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "topiary-core",
@@ -1511,7 +1511,7 @@ dependencies = [
 
 [[package]]
 name = "fama-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ruzstd",
  "wasmtime",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "fama-web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "dprint-plugin-jupyter",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "goffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "libc",
@@ -4090,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "ruby-fmt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "fama-common",
  "rubyfmt",
